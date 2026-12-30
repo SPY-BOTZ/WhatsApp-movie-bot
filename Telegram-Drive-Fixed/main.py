@@ -129,7 +129,8 @@ async def dl_file(request: Request):
     except Exception as track_err:
         logger.warning(f"Failed to record access metrics: {track_err}")
 
-    return await media_streamer(STORAGE_CHANNEL, file.file_id, file.name, request, force_download=force_download)
+    file_chat_id = getattr(file, "chat_id", None) or STORAGE_CHANNEL
+    return await media_streamer(file_chat_id, file.file_id, file.name, request, force_download=force_download)
 
 
 @app.get("/api/analytics")

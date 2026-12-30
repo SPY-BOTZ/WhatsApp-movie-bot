@@ -147,15 +147,6 @@
             opacity: 0.6;
             cursor: not-allowed;
         }
-        .btn-telegram {
-            background: #229ED9;
-            color: #ffffff;
-            margin-top: 10px;
-            text-decoration: none;
-        }
-        .btn-telegram:hover {
-            background: #1a8cc2;
-        }
         .profile-bar {
             display: flex;
             align-items: center;
@@ -307,10 +298,6 @@
                 <button id="send-btn" type="submit" class="btn btn-primary">📨 Send Comment</button>
             </form>
 
-            <a id="tg-link" href="https://t.me" target="_blank" rel="noopener noreferrer" class="btn btn-telegram">
-                ✈️ Telegram Connect
-            </a>
-
             <div id="comment-alert" class="alert"></div>
         </section>
     </div>
@@ -391,16 +378,6 @@
         if (movieParam) {
             movieInput.value = movieParam.slice(0, 120);
         }
-
-        // Populate Telegram Connect link
-        fetch('/api/telegramInfo')
-            .then(r => r.json())
-            .then(data => {
-                if (data && data.bot_url) {
-                    document.getElementById('tg-link').href = data.bot_url;
-                }
-            })
-            .catch(() => {});
 
         // Restore saved member profile if available
         let currentProfile = loadProfile();

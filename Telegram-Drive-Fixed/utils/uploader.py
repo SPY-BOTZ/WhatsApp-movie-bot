@@ -44,17 +44,26 @@ async def start_file_uploader(
         progress_args=(id, client, file_path),
         disable_notification=True,
     )
-    size = (
+    media_obj = (
         message.photo
         or message.document
         or message.video
         or message.audio
         or message.sticker
-    ).file_size
+    )
+    size = media_obj.file_size
+    unique_id = getattr(media_obj, "file_unique_id", None)
 
     filename = unquote_plus(filename)
 
-    DRIVE_DATA.new_file(directory_path, filename, message.id, size)
+    DRIVE_DATA.new_file(
+        directory_path,
+        filename,
+        message.id,
+        size,
+        chat_id=STORAGE_CHANNEL,
+        unique_id=unique_id,
+    )
     PROGRESS_CACHE[id] = ("completed", size, size)
 
     logger.info(f"Uploaded file {file_path} {id}")

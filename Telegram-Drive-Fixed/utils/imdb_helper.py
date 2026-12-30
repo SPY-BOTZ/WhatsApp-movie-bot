@@ -1,3 +1,4 @@
+import html
 import re
 import urllib.parse
 import urllib.request
@@ -303,7 +304,7 @@ def format_movie_batch_caption(
     rating: str = "",
     imdb_url: str = "",
     comment_url: str = "",
-    shorten_link_type: str = "download",
+    shorten_link_type: str = "stream",
     include_header: bool = True,
     include_links: bool = True,
 ) -> str:
@@ -341,14 +342,14 @@ def format_movie_batch_caption(
                 lines.append(f"**{label} LINK**🎥 👇")
 
             if shorten_link_type == "both":
-                if item.get("short_download_url"):
-                    lines.append(f"📥 Direct Download: {item['short_download_url']}")
                 if item.get("short_stream_url"):
-                    lines.append(f"🎬 Watch Online: {item['short_stream_url']}")
-            elif shorten_link_type == "stream":
-                lines.append(item.get("short_stream_url") or item.get("short_download_url") or "")
-            else:
+                    lines.append(f"🎬 **Play / Download:** {item['short_stream_url']}")
+                if item.get("short_download_url"):
+                    lines.append(f"📥 **Direct Download:** {item['short_download_url']}")
+            elif shorten_link_type == "download":
                 lines.append(item.get("short_download_url") or item.get("short_stream_url") or "")
+            else:
+                lines.append(item.get("short_stream_url") or item.get("short_download_url") or "")
 
             lines.append("")
 
@@ -370,6 +371,101 @@ def format_movie_batch_caption(
                 lines.append("")
             lines.append("💬 **Comment / Request:**")
             lines.append(clean_comment)
+
+    return "\n".join(lines).strip()
+
+
+def format_movie_batch_caption_html(
+    title: str,
+    release_date: str,
+    quality: str,
+    audio: str,
+    entries: list,
+    how_to_download_url: str = "",
+    rating: str = "",
+    imdb_url: str = "",
+    comment_url: str = "",
+    shorten_link_type: str = "stream",
+    include_header: bool = True,
+    include_links: bool = True,
+) -> str:
+    """
+    HTML version of the clean movie post (ParseMode.HTML) so bold quality labels
+    like <b>720p (1.30 GB) LINK</b> render crisply in every Telegram client and
+    movie titles containing '_', '*', '[', ']' never break formatting.
+    """
+    lines = []
+
+    def _safe_url(u: str) -> str:
+        clean = (u or "").strip()
+        if not clean.startswith(("http://", "https://")):
+            return ""
+        return html.escape(clean, quote=True)
+
+    if include_header:
+        lines.append(f"👷 <b>Name:</b> <b>{html.escape(str(title))}</b>")
+        if release_date and release_date != "N/A":
+            lines.append(f"📅 <b>Release Date:</b> {html.escape(str(release_date))}")
+        if quality:
+            lines.append(f"🌳 <b>Quality:</b> {html.escape(str(quality))}")
+        if audio:
+            lines.append(f"🍁 <b>Audio:</b> {html.escape(str(audio))}")
+        if rating and rating != "N/A":
+            lines.append(f"⭐ <b>IMDb Rating:</b> {html.escape(str(rating))}/10")
+        safe_imdb = _safe_url(imdb_url)
+        if safe_imdb:
+            lines.append(f"🍿 <b>IMDb Info:</b> {safe_imdb}")
+
+    if include_links:
+        if lines:
+            lines.append("")
+        lines.append("🔰 <b>All Available Links</b> 👇")
+        lines.append("")
+
+        for item in entries:
+            label = html.escape(str(item.get("quality_label") or item.get("resolution") or "HD"))
+            size_str = html.escape(str(item.get("size_str") or "").strip())
+            if size_str:
+                lines.append(f"<b>{label} ({size_str}) LINK</b> 🎥 👇")
+            else:
+                lines.append(f"<b>{label} LINK</b> 🎥 👇")
+
+            if shorten_link_type == "both":
+                s_u = _safe_url(item.get("short_stream_url", ""))
+                d_u = _safe_url(item.get("short_download_url", ""))
+                if s_u:
+                    lines.append(f"🎬 <b>Play / Download:</b> {s_u}")
+                if d_u:
+                    lines.append(f"📥 <b>Direct Download:</b> {d_u}")
+            elif shorten_link_type == "download":
+                u = _safe_url(item.get("short_download_url") or item.get("short_stream_url") or "")
+                if u:
+                    lines.append(u)
+            else:
+                u = _safe_url(item.get("short_stream_url") or item.get("short_download_url") or "")
+                if u:
+                    lines.append(u)
+
+            lines.append("")
+
+        clean_howto = (how_to_download_url or "").strip()
+        is_placeholder_howto = "yourchannel" in clean_howto.lower()
+        clean_comment = (comment_url or "").strip()
+        is_placeholder_comment = "your-app.koyeb.app" in clean_comment.lower() or "your-real-app.koyeb.app" in clean_comment.lower()
+
+        safe_howto = _safe_url(clean_howto) if (clean_howto and not is_placeholder_howto) else ""
+        safe_comment = _safe_url(clean_comment) if (clean_comment and not is_placeholder_comment) else ""
+
+        if safe_howto or safe_comment:
+            lines.append("━━━━━━━━━━━━━━")
+        if safe_howto:
+            lines.append("❓ <b>How to Download</b> 👇")
+            lines.append(safe_howto)
+        if safe_comment:
+            if safe_howto:
+                lines.append("")
+            lines.append("💬 <b>Comment / Request:</b>")
+            lines.append(safe_comment)
 
     return "\n".join(lines).strip()
 

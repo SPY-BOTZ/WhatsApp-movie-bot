@@ -50,6 +50,13 @@ class Folder:
         self.auth_hashes = []
 
 
+def _initial_views_count() -> int:
+    base = int(getattr(config, "INITIAL_FILE_VIEWS", 40) or 0)
+    if base >= 10:
+        return random.randint(max(1, base - 4), base + 4)
+    return max(0, base)
+
+
 class File:
     def __init__(
         self,
@@ -57,16 +64,20 @@ class File:
         file_id: int,
         size: int,
         path: str,
+        chat_id=None,
+        unique_id: str = None,
     ) -> None:
         self.name = name
         self.file_id = file_id
+        self.chat_id = chat_id
+        self.unique_id = unique_id
         self.id = getRandomID()
         self.size = size
         self.type = "file"
         self.trash = False
         self.path = path[:-1] if path[-1] == "/" else path
         self.upload_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.views_count = 0
+        self.views_count = _initial_views_count()
         self.downloads_count = 0
         self.last_viewed = None
         self.view_logs = []
@@ -91,13 +102,29 @@ class File:
             del logs[0]
 
 
+def _make_file_sig(name: str, size: int):
+    clean_name = (name or "").strip().lower()
+    clean_size = int(size or 0)
+    if not clean_name or clean_size <= 0:
+        return None
+    return (clean_name, clean_size)
+
+
+def _make_chat_msg_key(chat_id, msg_id: int):
+    cid = str(chat_id) if chat_id is not None else str(config.STORAGE_CHANNEL)
+    return (cid, int(msg_id))
+
+
 class NewDriveData:
     def __init__(self, contents: dict, used_ids: list) -> None:
         self.contents = contents
         self.used_ids = used_ids
+        self.bot_users = set()
         self.isUpdated = False
         self._used_ids_set = set(used_ids) if used_ids else set()
         self._indexed_msg_ids = set()
+        self._indexed_unique_ids = {}
+        self._indexed_file_sigs = {}
         self._dirty_on_disk = False
 
     def __getstate__(self):
@@ -105,14 +132,63 @@ class NewDriveData:
         state = self.__dict__.copy()
         state.pop("_used_ids_set", None)
         state.pop("_indexed_msg_ids", None)
+        state.pop("_indexed_unique_ids", None)
+        state.pop("_indexed_file_sigs", None)
         state.pop("_dirty_on_disk", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        if not hasattr(self, "bot_users") or self.bot_users is None:
+            self.bot_users = set()
+        elif not isinstance(self.bot_users, set):
+            self.bot_users = set(self.bot_users)
         self._used_ids_set = set(self.used_ids) if getattr(self, "used_ids", None) else set()
         self._indexed_msg_ids = set()
+        self._indexed_unique_ids = {}
+        self._indexed_file_sigs = {}
         self._dirty_on_disk = False
+
+    def _ensure_bot_users(self) -> set:
+        users = getattr(self, "bot_users", None)
+        if users is None:
+            users = set()
+            self.bot_users = users
+        elif not isinstance(users, set):
+            users = set(users)
+            self.bot_users = users
+        return users
+
+    def register_user(self, user_id: int) -> bool:
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        if uid <= 0:
+            return False
+        users = self._ensure_bot_users()
+        if uid not in users:
+            users.add(uid)
+            self.isUpdated = True
+            self._dirty_on_disk = True
+            return True
+        return False
+
+    def remove_user(self, user_id: int) -> bool:
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return False
+        users = self._ensure_bot_users()
+        if uid in users:
+            users.discard(uid)
+            self.isUpdated = True
+            self._dirty_on_disk = True
+            return True
+        return False
+
+    def get_bot_users(self) -> list:
+        return sorted(self._ensure_bot_users())
 
     def _ensure_id_set(self) -> set:
         s = getattr(self, "_used_ids_set", None)
@@ -123,17 +199,24 @@ class NewDriveData:
             self._used_ids_set = s
         return s
 
-    def _ensure_msg_id_set(self) -> set:
-        s = getattr(self, "_indexed_msg_ids", None)
-        if s is None:
+    def _ensure_indexes(self):
+        if (
+            getattr(self, "_indexed_msg_ids", None) is None
+            or getattr(self, "_indexed_unique_ids", None) is None
+            or getattr(self, "_indexed_file_sigs", None) is None
+        ):
             self.rebuild_indexes()
-            s = self._indexed_msg_ids
-        return s
+
+    def _ensure_msg_id_set(self) -> set:
+        self._ensure_indexes()
+        return self._indexed_msg_ids
 
     def rebuild_indexes(self) -> int:
-        """Rebuilds O(1) lookup sets for IDs and Telegram message IDs after loading pickle."""
+        """Rebuilds O(1) lookup indexes for IDs, (chat_id, msg_id), file_unique_id, and (name, size)."""
         id_set = set(getattr(self, "used_ids", []) or [])
         msg_ids = set()
+        unique_ids = {}
+        file_sigs = {}
         file_count = 0
 
         root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None
@@ -151,15 +234,60 @@ class NewDriveData:
                     elif item_type == "file":
                         file_count += 1
                         fid = getattr(item, "file_id", None)
+                        fchat = getattr(item, "chat_id", None)
                         if fid is not None:
-                            msg_ids.add(fid)
+                            msg_ids.add(_make_chat_msg_key(fchat, fid))
+                        item_path = "/" + "/".join(p for p in ((getattr(item, "path", "") or "").strip("/"), str(item_id)) if p)
+                        uid = getattr(item, "unique_id", None)
+                        if uid:
+                            unique_ids[str(uid)] = item_path
+                        sig = _make_file_sig(getattr(item, "name", ""), getattr(item, "size", 0))
+                        if sig:
+                            file_sigs[sig] = item_path
 
         self._used_ids_set = id_set
         self._indexed_msg_ids = msg_ids
+        self._indexed_unique_ids = unique_ids
+        self._indexed_file_sigs = file_sigs
         return file_count
 
-    def has_msg_id(self, msg_id: int) -> bool:
-        return msg_id in self._ensure_msg_id_set()
+    def has_msg_id(self, msg_id: int, chat_id=None) -> bool:
+        self._ensure_indexes()
+        return _make_chat_msg_key(chat_id, msg_id) in self._indexed_msg_ids
+
+    def find_duplicate_path(
+        self,
+        msg_id: int = None,
+        chat_id=None,
+        unique_id: str = None,
+        name: str = None,
+        size: int = None,
+    ):
+        """Returns existing drive path if file_unique_id or (name, size) already exists in Drive."""
+        self._ensure_indexes()
+        if unique_id:
+            existing = self._indexed_unique_ids.get(str(unique_id))
+            if existing:
+                return existing
+        sig = _make_file_sig(name, size)
+        if sig:
+            existing = self._indexed_file_sigs.get(sig)
+            if existing:
+                return existing
+        return None
+
+    def has_duplicate_file(
+        self,
+        msg_id: int = None,
+        chat_id=None,
+        unique_id: str = None,
+        name: str = None,
+        size: int = None,
+    ) -> bool:
+        self._ensure_indexes()
+        if msg_id is not None and _make_chat_msg_key(chat_id, msg_id) in self._indexed_msg_ids:
+            return True
+        return self.find_duplicate_path(msg_id=msg_id, chat_id=chat_id, unique_id=unique_id, name=name, size=size) is not None
 
     def get_file_count(self) -> int:
         root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None
@@ -242,11 +370,27 @@ class NewDriveData:
             self.save()
         return (folder.path + folder.id).replace("//", "/")
 
-    def new_file(self, path: str, name: str, file_id: int, size: int, save_now: bool = True):
+    def new_file(
+        self,
+        path: str,
+        name: str,
+        file_id: int,
+        size: int,
+        save_now: bool = True,
+        chat_id=None,
+        unique_id: str = None,
+    ):
         directory_folder, resolved_path = self._resolve_folder_safe(path)
-        file = File(name, file_id, size, resolved_path)
+        file = File(name, file_id, size, resolved_path, chat_id=chat_id, unique_id=unique_id)
         directory_folder.contents[file.id] = file
-        self._ensure_msg_id_set().add(file_id)
+        self._ensure_indexes()
+        self._indexed_msg_ids.add(_make_chat_msg_key(chat_id, file_id))
+        item_path = "/" + "/".join(p for p in (resolved_path.strip("/"), str(file.id)) if p)
+        if unique_id:
+            self._indexed_unique_ids[str(unique_id)] = item_path
+        sig = _make_file_sig(name, size)
+        if sig:
+            self._indexed_file_sigs[sig] = item_path
         self.isUpdated = True
         self._dirty_on_disk = True
         if save_now:
@@ -394,7 +538,14 @@ class NewDriveData:
         removed = folder_data.contents.pop(file_id, None)
         if removed is not None:
             if getattr(removed, "type", "") == "file":
-                self._ensure_msg_id_set().discard(getattr(removed, "file_id", None))
+                self._ensure_indexes()
+                self._indexed_msg_ids.discard(_make_chat_msg_key(getattr(removed, "chat_id", None), getattr(removed, "file_id", 0)))
+                uid = getattr(removed, "unique_id", None)
+                if uid:
+                    self._indexed_unique_ids.pop(str(uid), None)
+                sig = _make_file_sig(getattr(removed, "name", ""), getattr(removed, "size", 0))
+                if sig:
+                    self._indexed_file_sigs.pop(sig, None)
             elif getattr(removed, "type", "") == "folder":
                 self.rebuild_indexes()
         self.save()
@@ -464,6 +615,7 @@ class NewDriveData:
         recent_activity.sort(key=lambda x: x.get("time") or "", reverse=True)
 
         return {
+            "total_members": len(self._ensure_bot_users()),
             "total_files": total_files,
             "total_views": total_views,
             "total_downloads": total_downloads,
@@ -499,9 +651,12 @@ def ensure_drive_data() -> NewDriveData:
     return DRIVE_DATA
 
 
+_active_backup_msg_id: int = int(getattr(config, "DATABASE_BACKUP_MSG_ID", 0) or 0)
+
+
 # Function to backup the drive data to telegram
 async def backup_drive_data(loop=True):
-    global DRIVE_DATA
+    global DRIVE_DATA, _active_backup_msg_id
     logger.info("Starting backup drive data task.")
 
     while True:
@@ -526,26 +681,36 @@ async def backup_drive_data(loop=True):
                 f"{time_text}"
             )
 
-            try:
-                media_doc = InputMediaDocument(str(drive_cache_path), caption=caption)
-                msg = await client.edit_message_media(
-                    chat_id=config.STORAGE_CHANNEL,
-                    message_id=config.DATABASE_BACKUP_MSG_ID,
-                    media=media_doc,
-                )
-            except Exception as edit_err:
-                if "FLOOD_WAIT" in str(edit_err).upper():
-                    wait_s = int(getattr(edit_err, "value", 30) or 30) + 2
-                    logger.warning(f"Backup hit FloodWait, sleeping {wait_s}s")
-                    await asyncio.sleep(wait_s)
-                    continue
-                logger.warning(f"edit_message_media failed ({edit_err}), falling back to send_document")
+            msg = None
+            if _active_backup_msg_id and _active_backup_msg_id > 0:
+                try:
+                    media_doc = InputMediaDocument(str(drive_cache_path), caption=caption)
+                    msg = await client.edit_message_media(
+                        chat_id=config.STORAGE_CHANNEL,
+                        message_id=_active_backup_msg_id,
+                        media=media_doc,
+                    )
+                except Exception as edit_err:
+                    if "FLOOD_WAIT" in str(edit_err).upper():
+                        wait_s = int(getattr(edit_err, "value", 30) or 30) + 2
+                        logger.warning(f"Backup hit FloodWait, sleeping {wait_s}s")
+                        await asyncio.sleep(wait_s)
+                        continue
+                    logger.warning(f"edit_message_media failed on msg {_active_backup_msg_id} ({edit_err}), sending a fresh backup document.")
+
+            if msg is None:
                 msg = await client.send_document(
                     chat_id=config.STORAGE_CHANNEL,
                     document=str(drive_cache_path),
                     caption=caption,
                     file_name="drive.data",
                 )
+                if getattr(msg, "id", None) and msg.id != _active_backup_msg_id:
+                    _active_backup_msg_id = int(msg.id)
+                    logger.info(
+                        f"Active backup message updated to msg_id={_active_backup_msg_id}. "
+                        f"Set DATABASE_BACKUP_MSG_ID={_active_backup_msg_id} in Koyeb so restarts load this backup automatically."
+                    )
 
             DRIVE_DATA.isUpdated = False
             logger.info("Drive data backed up to Telegram successfully.")
@@ -587,7 +752,7 @@ async def init_drive_data():
 
 
 async def loadDriveData():
-    global DRIVE_DATA, BOT_MODE
+    global DRIVE_DATA, BOT_MODE, _active_backup_msg_id
 
     logger.info("Loading drive data.")
     ensure_drive_data()
@@ -596,14 +761,17 @@ async def loadDriveData():
         from utils.clients import get_client
 
         client = get_client()
-        msg = await client.get_messages(
-            config.STORAGE_CHANNEL, config.DATABASE_BACKUP_MSG_ID
-        )
+        msg = None
+        if config.DATABASE_BACKUP_MSG_ID and config.DATABASE_BACKUP_MSG_ID > 0:
+            msg = await client.get_messages(
+                config.STORAGE_CHANNEL, config.DATABASE_BACKUP_MSG_ID
+            )
         if msg and getattr(msg, "document", None) and getattr(msg.document, "file_name", "") == "drive.data":
             dl_path = await msg.download()
             with open(dl_path, "rb") as f:
                 DRIVE_DATA = dill.load(f)
             DRIVE_DATA.rebuild_indexes()
+            _active_backup_msg_id = int(config.DATABASE_BACKUP_MSG_ID)
             logger.info("Drive data loaded from Telegram backup.")
         else:
             logger.info("No prior drive.data document found in backup message. Initializing fresh storage.")
@@ -617,7 +785,12 @@ async def loadDriveData():
                     caption="🔐 **TG Drive Initial Backup File**\n\nDo not delete.",
                     file_name="drive.data",
                 )
-                logger.info(f"Initial backup document sent to Telegram (msg_id: {init_msg.id}).")
+                if getattr(init_msg, "id", None):
+                    _active_backup_msg_id = int(init_msg.id)
+                logger.info(
+                    f"Initial backup document sent to Telegram (msg_id: {init_msg.id}). "
+                    f"Set DATABASE_BACKUP_MSG_ID={init_msg.id} in Koyeb env to preserve files & members across restarts."
+                )
             except Exception as send_err:
                 logger.warning(f"Could not send initial backup doc: {send_err}")
     except Exception as e:

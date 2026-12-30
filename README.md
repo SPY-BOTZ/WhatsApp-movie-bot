@@ -62,16 +62,18 @@ Sabhi environment variables ko `.env` file mein ya Koyeb / Heroku / VPS ke Envir
 | `API_HASH` | **Yes** | `a1b2c3d4e5f6g7h8...` | Telegram API Hash from [my.telegram.org](https://my.telegram.org) |
 | `MAIN_BOT_TOKEN` | **Yes** | `6789012345:AA...` | Bot token for the main interactive Bot Mode (from [@BotFather](https://t.me/BotFather)) |
 | `BOT_TOKENS` | **Yes** | `6789012345:AA...,6789012346:BB...` | Comma-separated bot tokens used as download/stream workers |
-| `STORAGE_CHANNEL` | **Yes** | `-1001234567890` | Telegram Channel ID where files and backups are stored (Bot must be Admin!) |
-| `DATABASE_BACKUP_MSG_ID` | **Yes** | `2` | Message ID of any file/document sent to `STORAGE_CHANNEL` for storing database backups |
-| `WEBSITE_URL` | **Yes** | `https://your-app.koyeb.app` | Public URL of your deployed website (Direct Download & Stream links isi URL par bante hain) |
+| `STORAGE_CHANNEL` | **Yes** | `-1001234567890,-1009876543210` | Primary Telegram Store Channel ID(s) — single ya comma-separated multiple IDs supported! (Optional: `EXTRA_STORE_CHANNELS` bhi add kar sakte hain) |
+| `EXTRA_STORE_CHANNELS` | Optional | `-1009876543210` | Extra comma-separated store channel IDs for multi-channel `/index all` (zero-copy) |
+| `DATABASE_BACKUP_MSG_ID` | **Yes** | `2` | Message ID of the `drive.data` backup document in primary `STORAGE_CHANNEL` (check startup log if changing) |
+| `WEBSITE_URL` | **Yes** | `https://your-app.koyeb.app` | Public URL of your deployed website (Play, Direct Download & Comment links isi URL par bante hain) |
 | `TELEGRAM_ADMIN_IDS` | Recommended | `123456789,987654321` | Comma-separated Telegram User IDs of Primary Owners who have access to the bot |
 | `ADMIN_PASSWORD` | Optional | `admin` | Password for web drive admin panel (default: `admin`) |
 | `IMDB_API_KEY` | Recommended | `1a2b3c4d` | OMDb / IMDb API Key for movie posters, ratings & release dates (alias: `OMDB_API_KEY`). Get free at [omdbapi.com](https://www.omdbapi.com/apikey.aspx) |
 | `ENABLE_IMDB` | Optional | `True` | `True` to enable automatic IMDb poster & details on video upload, `False` to disable |
-| `SHORTENER_URL` | Optional | `https://gplinks.com/api` | URL Shortener API endpoint (supports GPlinks, Droplink, Arolinks, ModijiURL, Shareus, or custom template `https://site.com/api?api={api}&url={url}`) |
+| `SHORTENER_URL` | Optional | `https://arolinks.com/api` | URL Shortener API endpoint (supports Arolinks, GPlinks, Droplink, ModijiURL, Shareus, etc. — `/api` auto-appends if omitted) |
 | `SHORTENER_API` | Optional | `your_shortener_api_key` | API key/token for your URL shortener service (never share publicly) |
-| `SHORTEN_LINK_TYPE` | Optional | `download` | Which link to shorten in movie posts: `download` (default — direct download after shortener), `stream`, or `both` |
+| `SHORTEN_LINK_TYPE` | Optional | `stream` | Which link to shorten in movie posts: `stream` (default — Play + Download page `/stream` after shortener), `download`, or `both` |
+| `INITIAL_FILE_VIEWS` | Optional | `40` | Starting view count around ~40 (`36–44`) for newly uploaded/indexed files; real member visits increment normally |
 | `HOW_TO_DOWNLOAD_URL` | Optional | `https://t.me/yourchannel/10` | Tutorial/guide link shown at the bottom of movie posts under **How to Download** |
 | `MOVIE_BATCH_WAIT` | Optional | `5` | Seconds (1–30) to wait so multiple qualities (`480p`, `720p`, `1080p`) uploaded together are grouped into ONE poster post |
 | `POST_CHANNEL` | Optional | `-1001234567890` | Channel ID(s) or `@username` (comma-separated) where every new movie/file post is auto-posted (Bot must be Admin with Post Messages permission!) |
@@ -91,15 +93,17 @@ API_HASH=your_api_hash_here
 MAIN_BOT_TOKEN=your_main_bot_token
 BOT_TOKENS=your_worker_bot_token_1,your_worker_bot_token_2
 STORAGE_CHANNEL=-1001234567890
+EXTRA_STORE_CHANNELS=
 DATABASE_BACKUP_MSG_ID=2
 WEBSITE_URL=https://your-real-app.koyeb.app
 TELEGRAM_ADMIN_IDS=123456789
 ADMIN_PASSWORD=admin
 ENABLE_IMDB=True
 IMDB_API_KEY=your_omdb_api_key
-SHORTENER_URL=https://gplinks.com/api
+SHORTENER_URL=https://arolinks.com/api
 SHORTENER_API=your_shortener_api_key
-SHORTEN_LINK_TYPE=download
+SHORTEN_LINK_TYPE=stream
+INITIAL_FILE_VIEWS=40
 HOW_TO_DOWNLOAD_URL=https://t.me/yourchannel/10
 MOVIE_BATCH_WAIT=5
 POST_CHANNEL=-1001234567890
@@ -165,19 +169,23 @@ PORT=8000
   - Har quality ke side me file ka exact size MB/GB me dikhta hai (jaise `480p (450.20 MB) LINK🎥 👇`).
   - `POST_CHANNEL` set karne par har naya movie/file post automatically Telegram channel par post ho jata hai (bot ko channel me **Admin + Post Messages** permission dein).
 
-### 6. Bulk Indexing — 1 Lakh+ Files Error-Free (New!)
+### 6. Bulk Indexing — 1 Lakh+ Files • Zero Duplicates (New!)
 - `/index <start_msg_id> <end_msg_id>`
   - *Example:* `/index 1 100000`
-  - Same `STORAGE_CHANNEL` me pehle se maujood files ko **zero-copy** se fast index karta hai (duplicate auto-skip, atomic save har 1,000 files par, FloodWait auto-retry).
+  - Primary `STORAGE_CHANNEL` me pehle se maujood files ko **zero-copy** se fast index karta hai.
+- `/index all <start_msg_id> <end_msg_id>`
+  - Sabhi configured `STORAGE_CHANNEL` / `EXTRA_STORE_CHANNELS` ko ek sath zero-copy se index karta hai!
 - `/index <@channel ya -100id> <start_msg_id> <end_msg_id>`
   - *Example:* `/index -1001234567890 1 50000`
-  - Doosre channel se files copy karke `STORAGE_CHANNEL` me index karta hai.
+  - Doosre channel se files copy karke `STORAGE_CHANNEL` me index karta hai (duplicate files copy karne se **pehle** hi skip ho jati hain!).
 - `/index_status` — Live progress, speed (msg/s), ETA, duplicates & total files dikhata hai.
 - `/index_stop` — Chal raha index safely rok kar sara progress save kar deta hai.
 
-### 7. Views & Analytics
+### 7. Stats & Member Broadcast (New!)
 - `/stats` (ya `/views`)
-  - Total Files, Total Views/Streams, Total Downloads, Most Viewed Files list, aur Recent Member streaming access logs dikhata hai.
+  - Total Bot Members, Store Channel(s), Total Files, Total Views/Streams, Total Downloads, Most Viewed Files list, aur Recent Member access logs dikhata hai.
+- `/broadcast <message>` (ya kisi bhi text/photo/video post ko reply karke `/broadcast`)
+  - Sabhi saved bot members ko ek sath message/media broadcast karta hai (FloodWait retry, blocked users auto-cleanup, live progress report).
 
 ---
 
