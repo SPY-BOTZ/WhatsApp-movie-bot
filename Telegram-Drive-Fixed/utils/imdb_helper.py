@@ -21,46 +21,119 @@ VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".wmv", ".m4v", ".ts", ".3gp", ".ogv"
 }
 
+_CHANNEL_JUNK_RE = re.compile(
+    r'\b('
+    r'movietimecinema|mkvcinemas|vegamovies|filmyzilla|filmywap|cinevood|bolly4u|'
+    r'hdhub4u|katmoviehd|olamovies|tamilrockers|tamilblasters|tamilmv|isaimini|'
+    r'moviesda|kuttymovies|jiorockers|sdmoviespoint|9xmovies|pagalmovies|worldfree4u|'
+    r'yts|rarbg|psa|pahe|tgx|galaxy|eztv|ettv|aac5|dd5|esubs|msubs|hcsub|'
+    r'1xbet|telegram|join|channel|fullmovie|movie|series|complete|repack|remux|'
+    r'proper|unrated|extended|uncut|dubbed|org|original|amzn|nf|dsnp|hotstar|zee5|'
+    r'sonyliv|jiocinema|mxplayer|voot|altbalaji|ullu|aha|sunnxt|erosnow|hoichoi'
+    r')\b',
+    flags=re.IGNORECASE,
+)
+
+
+def extract_episode_info(raw_name: str) -> tuple[str, int]:
+    """
+    Detects season/episode marker (e.g. S06E13, E13, EP13, Episode 13) for series batching & sorting.
+    Returns (label, sort_order).
+    """
+    name = (raw_name or "")
+    for ext in VIDEO_EXTENSIONS:
+        if name.lower().endswith(ext):
+            name = name[:-len(ext)]
+            break
+    se = re.search(r'\b[sS](\d{1,2})[\s._-]*[eE][pP]?[\s._-]*(\d{1,3})\b', name)
+    if se:
+        s_num, e_num = int(se.group(1)), int(se.group(2))
+        return f"S{s_num:02d}E{e_num:02d}", s_num * 10000 + e_num
+    ep = re.search(r'\b(?:ep(?:isode)?[\s._-]*|e)(\d{1,3})\b', name, flags=re.IGNORECASE)
+    if ep:
+        e_num = int(ep.group(1))
+        if 0 < e_num < 999:
+            return f"E{e_num:02d}", e_num
+    return "", 0
+
+
 def clean_movie_title(raw_name: str) -> tuple[str, Optional[str]]:
     """
-    Cleans messy video filenames like:
-    'Inception.2010.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4'
-    Returns: ('Inception', '2010')
+    Cleans messy video/series filenames like:
+    'Inception.2010.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4' -> ('Inception', '2010')
+    'Htgawm E13 MovieTimeCinema.mkv' -> ('Htgawm', None)
     """
-    name = raw_name
+    name = raw_name or ""
     for ext in VIDEO_EXTENSIONS:
         if name.lower().endswith(ext):
             name = name[:-len(ext)]
             break
 
-    # Replace dots, underscores, plus with spaces
-    name = re.sub(r'[\._\+]', ' ', name)
+    # Remove @usernames and URLs first
+    name = re.sub(r'https?://\S+|www\.\S+', ' ', name, flags=re.IGNORECASE)
+    name = re.sub(r'@[\w_]+', ' ', name)
+
+    # Remove bracketed tags like [YTS.MX], (MovieTimeCinema), empty ()
+    name = re.sub(r'\[.*?\]', ' ', name)
+    name = re.sub(r'\(\s*\)', ' ', name)
+
+    # Replace dots, underscores, plus, pipes, slashes with spaces
+    name = re.sub(r'[\._\+|/]+', ' ', name)
 
     # Extract 4-digit year (1920-2099)
     year = None
     year_match = re.search(r'\b(19\d{2}|20\d{2})\b', name)
     if year_match:
         year = year_match.group(1)
-        year_idx = year_match.start()
-        name = name[:year_idx]
+        # Keep text before year when it's meaningful
+        before = name[:year_match.start()].strip()
+        if len(before) >= 2:
+            name = before
+
+    # If a season/episode marker appears (e.g. S06E13, E13, EP 13, Season 6), cut trailing junk after it
+    se_match = re.search(
+        r'\b(?:s\d{1,2}[\s-]*e[p]?\s*\d{1,3}|season\s*\d{1,2}|ep(?:isode)?\s*\d{1,3}|e\d{1,3})\b',
+        name,
+        flags=re.IGNORECASE,
+    )
+    if se_match:
+        before_se = name[:se_match.start()].strip()
+        if len(before_se) >= 2:
+            name = before_se
 
     # Remove quality, codecs, resolutions, release groups and languages
     junk_patterns = [
-        r'\b(480p|720p|1080p|2160p|4k|uhd|fhd|hd|sd|cam|hdrip|web-dl|webrip|bluray|brrip|dvdrip|hdtv)\b',
-        r'\b(x264|x265|hevc|h264|h265|10bit|8bit|aac|ac3|dts|ddp5\.1|atmos|mp3)\b',
-        r'\b(hindi|english|dual audio|multi audio|sub|esub|dubbed|proper|hq|extended|uncut)\b',
-        r'\[.*?\]', r'\(.*?\)',
-        r'\b(s\d{1,2}e\d{1,2}|s\d{1,2}|season\s*\d+|episode\s*\d+)\b',
+        r'\b(2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hd|sd|cam|camrip|hdrip|web-dl|webrip|web|bluray|brrip|dvdrip|hdtv|hdtc|hdts|predvd)\b',
+        r'\b(x264|x265|hevc|h264|h265|10bit|8bit|aac|ac3|eac3|dts|ddp5|ddp|atmos|mp3|av1|vp9|xvid)\b',
+        r'\b(hindi|english|tamil|telugu|malayalam|kannada|bengali|punjabi|marathi|spanish|korean|japanese|dual audio|multi audio|multi|dual|sub|esub|hin|eng|tam|tel|mal|kan)\b',
+        r'\(.*?\)',
+        r'\b(s\d{1,2}e\d{1,2}|s\d{1,2}|ep?\s*\d{1,3}|season\s*\d+|episode\s*\d+|part\s*\d+|vol\s*\d+)\b',
     ]
 
     for pattern in junk_patterns:
         name = re.sub(pattern, ' ', name, flags=re.IGNORECASE)
 
+    # Remove common channel / release site names
+    name = _CHANNEL_JUNK_RE.sub(' ', name)
+
     # Clean whitespace and trailing symbols
     name = re.sub(r'[^a-zA-Z0-9\s\'-]', ' ', name)
-    name = ' '.join(name.split()).strip()
+    name = re.sub(r'\s*-\s*$', '', name)
+    name = ' '.join(name.split()).strip(" -'")
 
     return name, year
+
+
+def get_batch_match_key(raw_name: str) -> str:
+    """Normalized base key so qualities (480p/720p/1080p) and episodes (E12/E13/E14) group into ONE post."""
+    clean_title, _ = clean_movie_title(raw_name)
+    base = (clean_title or raw_name or "").lower()
+    base = re.sub(r'[^a-z0-9\s]', ' ', base)
+    tokens = [t for t in base.split() if t and len(t) > 0]
+    if not tokens:
+        return "untitled"
+    # Keep first 3 meaningful tokens to tolerate trailing site/rip tags
+    return " ".join(tokens[:3])
 
 def _urllib_get_json(url: str, headers: dict = None) -> Optional[dict]:
     """Helper for synchronous HTTP GET using urllib"""
@@ -163,29 +236,49 @@ async def fetch_imdb_public_suggestion(title: str) -> Optional[Dict[str, Any]]:
         logger.warning(f"IMDb public suggestion fallback failed: {e}")
     return None
 
-async def get_imdb_info(file_name: str) -> Optional[Dict[str, Any]]:
+async def get_imdb_info(file_name: str, caption_hint: str = "") -> Optional[Dict[str, Any]]:
     """
-    Main function to get IMDb information for a given filename.
-    1. Checks if it's a video file or movie title.
-    2. Cleans filename to get (title, year).
-    3. Fetches details via OMDb if API key is provided in config.
-    4. Falls back to public IMDb suggestion if no key or OMDb fails.
+    Main function to get IMDb information for a given filename (with optional caption fallback).
+    Tries cleaned filename, caption first line, and shorter word prefixes so posters are found reliably.
     """
+    candidates = []
     clean_title, year = clean_movie_title(file_name)
-    if not clean_title or len(clean_title) < 2:
+    if clean_title and len(clean_title) >= 2:
+        candidates.append((clean_title, year))
+        words = clean_title.split()
+        if len(words) > 3:
+            candidates.append((" ".join(words[:3]), year))
+        if len(words) > 2:
+            candidates.append((" ".join(words[:2]), year))
+
+    if caption_hint:
+        first_line = (caption_hint.strip().splitlines()[0] if caption_hint.strip() else "").strip()
+        if first_line:
+            cap_title, cap_year = clean_movie_title(first_line)
+            if cap_title and len(cap_title) >= 2 and all(c[0].lower() != cap_title.lower() for c in candidates):
+                candidates.append((cap_title, cap_year or year))
+
+    if not candidates:
         return None
 
     api_key = getattr(config, "IMDB_API_KEY", "") or getattr(config, "OMDB_API_KEY", "")
-    
     data = None
-    if api_key:
-        data = await fetch_omdb_details(clean_title, year, api_key)
+    best_title = candidates[0][0]
+    best_year = candidates[0][1]
 
-    if not data:
-        data = await fetch_imdb_public_suggestion(clean_title)
+    for q_title, q_year in candidates:
+        if api_key:
+            data = await fetch_omdb_details(q_title, q_year, api_key)
+        if not data:
+            data = await fetch_imdb_public_suggestion(q_title)
+        if data:
+            best_title, best_year = q_title, q_year
+            break
 
     if not data:
         return None
+
+    clean_title, year = best_title, best_year
 
     poster = data.get("Poster")
     if poster in ("N/A", None, ""):
@@ -286,11 +379,15 @@ def extract_media_details(file_name: str, imdb_info: Optional[Dict[str, Any]] = 
     else:
         audio = "Original"
 
+    ep_label, ep_order = extract_episode_info(file_name)
+
     return {
         "resolution": resolution,
         "resolution_order": resolution_order,
         "source_quality": source_quality or "HDRip",
         "audio": audio,
+        "episode": ep_label,
+        "episode_order": ep_order,
     }
 
 

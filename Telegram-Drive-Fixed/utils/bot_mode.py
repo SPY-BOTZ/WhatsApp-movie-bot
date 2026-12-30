@@ -1,6 +1,9 @@
 import asyncio
 import html
+import os
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 from pyrogram import Client, filters
@@ -16,7 +19,7 @@ logger = Logger(__name__)
 
 # Resilient imports so bot never crashes on startup if files are added sequentially on GitHub
 try:
-    from utils.shortener import shorten_url, shorten_url_with_status, is_shortener_configured, get_shortener_host
+    from utils.shortener import shorten_url, shorten_url_with_status, is_shortener_configured, get_shortener_host, _is_safe_http_url
 except ImportError:
     logger.warning("utils.shortener not found. Using pass-through URL handler.")
     async def shorten_url(long_url: str) -> str:
@@ -27,6 +30,8 @@ except ImportError:
         return False
     def get_shortener_host() -> str:
         return ""
+    def _is_safe_http_url(url: str) -> bool:
+        return bool(url and url.startswith(("http://", "https://")))
 
 try:
     from utils.admin_manager import admin_manager
@@ -57,6 +62,7 @@ try:
         get_imdb_info,
         format_imdb_caption,
         clean_movie_title,
+        get_batch_match_key,
         extract_media_details,
         format_movie_batch_caption,
         format_movie_batch_caption_html,
@@ -71,11 +77,15 @@ except ImportError:
         name = name.replace('.', ' ').replace('_', ' ').replace('-', ' ').strip()
         return name, ""
 
-    async def get_imdb_info(query: str, year: str = ""):
+    def get_batch_match_key(raw_name: str) -> str:
+        t, _ = clean_movie_title(raw_name)
+        return " ".join((t or raw_name or "untitled").lower().split()[:3])
+
+    async def get_imdb_info(query: str, caption_hint: str = ""):
         return None
 
     def extract_media_details(file_name: str, imdb_info=None):
-        return {"resolution": "HD", "resolution_order": 9999, "source_quality": "HDRip", "audio": "Original"}
+        return {"resolution": "HD", "resolution_order": 9999, "source_quality": "HDRip", "audio": "Original", "episode": "", "episode_order": 0}
 
     def format_movie_batch_caption(title, release_date, quality, audio, entries, how_to_download_url="", rating="", imdb_url="", comment_url="", shorten_link_type="stream", include_header=True, include_links=True):
         lines = [f"👷 **Name:** {title}"]
@@ -141,6 +151,7 @@ You can use this bot to upload/index files directly to your TG Drive website and
 
 SET_FOLDER_PATH_CACHE = {}  # Cache to store folder paths for callback selection
 PENDING_MOVIE_BATCHES = {}  # (user_id, batch_key) -> {"items": [...], "task": Task, ...}
+_ACTIVE_UPLOADS = {}  # user_id -> count of in-flight copy/index operations
 _BATCH_LOCK = asyncio.Lock()
 _POST_CHANNEL_LOCK = asyncio.Lock()
 _COPY_SEMAPHORE = asyncio.Semaphore(4)
@@ -934,8 +945,115 @@ async def shortener_handler(client: Client, message: Message):
     await safe_reply_text(message, text)
 
 
+def _download_poster_bytes_sync(url: str, max_bytes: int = 10 * 1024 * 1024) -> tuple[bytes, str]:
+    """Safely downloads an image poster from a public http/https URL (max 10 MB)."""
+    if not url or not _is_safe_http_url(url):
+        return b"", ""
+    current = url.strip()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    for _ in range(4):
+        if not _is_safe_http_url(current):
+            return b"", ""
+        req = urllib.request.Request(current, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if not (200 <= resp.status < 300):
+                    return b"", ""
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                data = resp.read(max_bytes + 1)
+                if not data or len(data) > max_bytes:
+                    return b"", ""
+                # Verify real image content (header or magic bytes)
+                is_img = (
+                    ctype.startswith("image/")
+                    or data[:3] == b"\xff\xd8\xff"  # JPEG
+                    or data[:8] == b"\x89PNG\r\n\x1a\n"  # PNG
+                    or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")  # WEBP
+                )
+                if not is_img:
+                    return b"", ""
+                ext = ".png" if data[:8] == b"\x89PNG\r\n\x1a\n" else (".webp" if data[:4] == b"RIFF" else ".jpg")
+                return data, ext
+        except urllib.error.HTTPError as he:
+            if he.code in (301, 302, 303, 307, 308):
+                loc = he.headers.get("Location")
+                if loc:
+                    from urllib.parse import urljoin
+                    current = urljoin(current, loc)
+                    continue
+            return b"", ""
+        except Exception:
+            return b"", ""
+    return b"", ""
+
+
+async def _resolve_batch_poster(imdb_poster_url: str, source_messages: list) -> tuple[str, str]:
+    """
+    3-tier reliable poster resolver:
+    1. Downloads IMDb/OMDb poster URL locally so Telegram never rejects/times out on Amazon CDN hotlinks.
+    2. Falls back to the video/document's own built-in Telegram thumbnail (e.g. cover art shown in Telegram).
+    3. Falls back to the remote IMDb URL string if local download failed.
+    Returns (poster_arg_for_telegram, temp_file_path_to_cleanup).
+    """
+    # Tier 1: Download IMDb/OMDb poster to local temp file
+    if imdb_poster_url and _is_safe_http_url(imdb_poster_url):
+        try:
+            img_bytes, ext = await asyncio.to_thread(_download_poster_bytes_sync, imdb_poster_url)
+            if img_bytes:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=ext, prefix="tg_poster_") as tmp:
+                    tmp.write(img_bytes)
+                    return tmp.name, tmp.name
+        except Exception as dl_err:
+            logger.warning(f"Poster download failed ({dl_err}); checking Telegram thumbnail fallback.")
+
+    # Tier 2: Built-in Telegram video/document thumbnail (largest size)
+    for src_msg in (source_messages or []):
+        try:
+            media = get_media_from_message(src_msg)
+            thumbs = getattr(media, "thumbs", None) if media else None
+            if thumbs:
+                best_thumb = max(
+                    thumbs,
+                    key=lambda t: (getattr(t, "width", 0) or 0) * (getattr(t, "height", 0) or 0),
+                )
+                thumb_fid = getattr(best_thumb, "file_id", None)
+                if thumb_fid:
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg", prefix="tg_thumb_") as tmp:
+                        tmp_path = tmp.name
+                    dl_res = await _run_with_floodwait(
+                        lambda fid=thumb_fid, p=tmp_path: main_bot.download_media(fid, file_name=p),
+                        max_retries=2,
+                    )
+                    if dl_res and os.path.exists(dl_res) and os.path.getsize(dl_res) > 512:
+                        return dl_res, dl_res
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+        except Exception as thumb_err:
+            logger.debug(f"Could not extract Telegram thumbnail: {thumb_err}")
+
+    # Tier 3: Remote URL fallback
+    if imdb_poster_url and _is_safe_http_url(imdb_poster_url):
+        return imdb_poster_url, ""
+    return "", ""
+
+
+def _get_forward_chat_id(message: Message):
+    fwd = getattr(message, "forward_from_chat", None)
+    if fwd and getattr(fwd, "id", None):
+        return fwd.id
+    origin = getattr(message, "forward_origin", None)
+    chat = getattr(origin, "chat", None) if origin else None
+    if chat and getattr(chat, "id", None):
+        return chat.id
+    return None
+
+
 async def _flush_movie_batch(batch_key: tuple):
-    """Waits for the debounce window, then publishes one combined poster post with sizes, direct download links, and auto-post."""
+    """Waits for debounce window + any in-flight copies, then publishes ONE combined poster post with all qualities/episodes."""
+    user_id = batch_key[0]
     async with _BATCH_LOCK:
         batch = PENDING_MOVIE_BATCHES.get(batch_key)
     if not batch:
@@ -944,6 +1062,14 @@ async def _flush_movie_batch(batch_key: tuple):
     wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
     try:
         await asyncio.sleep(wait_sec)
+        # Wait politely for any sibling files from the same user still copying to STORAGE_CHANNEL
+        extra_waits = 0
+        while _ACTIVE_UPLOADS.get(user_id, 0) > 0 and extra_waits < 45:
+            await asyncio.sleep(1.0)
+            extra_waits += 1
+        # Give a brief 1.5s grace window after the last copy completes to catch any late batch merge
+        if extra_waits > 0:
+            await asyncio.sleep(1.5)
     except asyncio.CancelledError:
         return
 
@@ -955,9 +1081,11 @@ async def _flush_movie_batch(batch_key: tuple):
     anchor_msg: Message = batch["anchor_message"]
     status_msg: Message = batch["status_message"]
     items: list = batch["items"]
+    source_messages: list = batch.get("source_messages") or [anchor_msg]
     base_url = get_base_url()
     how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
     shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "stream")
+    temp_poster_path = ""
 
     try:
         await safe_edit_text(
@@ -965,38 +1093,50 @@ async def _flush_movie_batch(batch_key: tuple):
             f"⏳ Preparing movie poster & shortening {len(items)} link(s)..."
         )
 
-        # Fetch IMDb info once using the first file's name
+        # Fetch IMDb info once using the first file's name (+ caption fallback hint)
         imdb_info = None
         if getattr(config, "ENABLE_IMDB", True):
             try:
-                imdb_info = await get_imdb_info(items[0]["file_name"])
+                caption_hint = getattr(anchor_msg, "caption", "") or ""
+                imdb_info = await get_imdb_info(items[0]["file_name"], caption_hint=caption_hint)
             except Exception as e:
                 logger.warning(f"Error fetching IMDb info for batch: {e}")
 
-        # Parse resolution, quality, audio for each uploaded file
+        # Parse resolution, episode, quality, audio for each uploaded file
         for item in items:
             details = extract_media_details(item["file_name"], imdb_info)
             item["resolution"] = details["resolution"]
             item["resolution_order"] = details["resolution_order"]
             item["source_quality"] = details["source_quality"]
             item["audio"] = details["audio"]
+            item["episode"] = details.get("episode", "")
+            item["episode_order"] = details.get("episode_order", 0)
 
-        # Sort lowest -> highest resolution (e.g. 480p, 720p, 1080p, 2160p)
-        items.sort(key=lambda x: (x.get("resolution_order", 9999), x.get("file_size", 0)))
+        # Sort episodes in order (E12, E13, E14) and movie qualities lowest -> highest (480p, 720p, 1080p)
+        items.sort(key=lambda x: (x.get("episode_order", 0), x.get("resolution_order", 9999), x.get("file_size", 0)))
 
-        # Disambiguate duplicate resolutions (e.g., two 720p files)
-        res_counts = {}
+        # Build crisp unique quality/episode labels (e.g. "720p", "E13", "E13 • 720p", "HD #1")
+        label_counts = {}
         for item in items:
-            r = item["resolution"]
-            res_counts[r] = res_counts.get(r, 0) + 1
+            ep = item.get("episode") or ""
+            res = item["resolution"]
+            if ep and res != "HD":
+                base_lbl = f"{ep} • {res}"
+            elif ep:
+                base_lbl = ep
+            else:
+                base_lbl = res
+            item["_base_label"] = base_lbl
+            label_counts[base_lbl] = label_counts.get(base_lbl, 0) + 1
+
         seen_counts = {}
         for item in items:
-            r = item["resolution"]
-            if res_counts[r] > 1:
-                seen_counts[r] = seen_counts.get(r, 0) + 1
-                item["quality_label"] = f"{r} #{seen_counts[r]}"
+            bl = item["_base_label"]
+            if label_counts[bl] > 1:
+                seen_counts[bl] = seen_counts.get(bl, 0) + 1
+                item["quality_label"] = f"{bl} #{seen_counts[bl]}"
             else:
-                item["quality_label"] = r
+                item["quality_label"] = bl
 
         # Concurrently shorten URLs for all items (bounded to avoid shortener rate limits)
         shortener_sem = asyncio.Semaphore(4)
@@ -1077,7 +1217,6 @@ async def _flush_movie_batch(batch_key: tuple):
             return
 
         # Clean post with NO inline buttons — IMDb Info & Comment URL are inside the caption text itself
-        reply_markup = None
         comment_url = f"{base_url}/comment" if base_url else ""
 
         full_caption = format_movie_batch_caption_html(
@@ -1123,7 +1262,10 @@ async def _flush_movie_batch(batch_key: tuple):
             include_links=True,
         )
 
-        poster = imdb_info.get("poster") if imdb_info else None
+        # Resolve reliable poster: 1) downloaded IMDb poster, 2) Telegram video thumbnail, 3) remote URL
+        imdb_poster_url = imdb_info.get("poster") if imdb_info else ""
+        poster, temp_poster_path = await _resolve_batch_poster(imdb_poster_url, source_messages)
+
         sent_photo = False
         if poster:
             try:
@@ -1151,9 +1293,9 @@ async def _flush_movie_batch(batch_key: tuple):
         if not sent_photo:
             await safe_edit_text(status_msg, full_caption, parse_mode=ParseMode.HTML)
 
-        # Auto-post to configured Telegram channel(s) using ParseMode.HTML so bold labels are crisp
+        # Auto-post to configured Telegram channel(s) using the SAME reliable poster & ALL qualities together
         posted_count, failed_channels = await _post_to_channels(
-            poster=poster,
+            poster=poster or None,
             full_caption=full_caption,
             header_caption=header_caption,
             links_text=links_text,
@@ -1170,7 +1312,7 @@ async def _flush_movie_batch(batch_key: tuple):
         if not getattr(config, "POST_CHANNELS", None):
             diag_notes.append("ℹ️ Auto-post skipped: `POST_CHANNEL` is not set in Koyeb env.")
         elif posted_count > 0 or failed_channels:
-            ch_note = f"📢 Auto-posted to **{posted_count}** channel(s)."
+            ch_note = f"📢 Auto-posted **{len(items)} link(s)** to **{posted_count}** channel(s)."
             if failed_channels:
                 ch_note += f"\n❌ Failed: `{'; '.join(failed_channels)}` (make bot Admin with Post Messages permission)."
             diag_notes.append(ch_note)
@@ -1196,6 +1338,12 @@ async def _flush_movie_batch(batch_key: tuple):
     except Exception as e:
         logger.error(f"Error flushing movie batch: {e}")
         await safe_edit_text(status_msg, f"❌ **Post Generation Failed:** `{str(e)}`")
+    finally:
+        if temp_poster_path and os.path.exists(temp_poster_path):
+            try:
+                os.unlink(temp_poster_path)
+            except OSError:
+                pass
 
 
 # Bulk Channel Indexing Commands (supports 100,000+ files error-free)
@@ -1544,6 +1692,7 @@ async def file_handler(client: Client, message: Message):
         )
         return
 
+    _ACTIVE_UPLOADS[user_id] = _ACTIVE_UPLOADS.get(user_id, 0) + 1
     try:
         drive = ensure_drive_data()
         src_media = get_media_from_message(message)
@@ -1601,12 +1750,14 @@ async def file_handler(client: Client, message: Message):
         stream_url = f"{base_url}/stream?path={file_path}" if base_url else ""
         folder_url = f"{base_url}/?path={current_folder}" if base_url else ""
 
-        # Group video/movie uploads together so 480p + 720p + 1080p create ONE poster post
+        # Group video/movie/episode uploads together so ALL qualities & episodes sit under ONE poster
         if is_video:
             clean_title, _ = clean_movie_title(file_name)
-            norm_title = (clean_title or file_name).lower().strip()
+            match_key = get_batch_match_key(file_name)
+            first_token = match_key.split()[0] if match_key else ""
+            fwd_chat_id = _get_forward_chat_id(message)
             mg_id = getattr(message, "media_group_id", None)
-            batch_id = f"mg:{mg_id}" if mg_id else f"title:{norm_title}"
+            batch_id = f"mg:{mg_id}" if mg_id else f"title:{match_key}"
             batch_key = (user_id, batch_id)
 
             item_entry = {
@@ -1623,11 +1774,28 @@ async def file_handler(client: Client, message: Message):
             wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
             async with _BATCH_LOCK:
                 existing = PENDING_MOVIE_BATCHES.get(batch_key)
+                # Smart merge: match active batch for same user when base title token matches (e.g. Htgawm E12/E13/E14)
+                if not existing and not mg_id:
+                    for bk, bv in PENDING_MOVIE_BATCHES.items():
+                        if bk[0] != user_id:
+                            continue
+                        b_first = bv.get("first_token", "")
+                        b_fwd = bv.get("fwd_chat_id")
+                        same_token = bool(first_token and len(first_token) >= 3 and first_token == b_first)
+                        same_fwd_prefix = bool(fwd_chat_id and b_fwd == fwd_chat_id and first_token and b_first and first_token[:3] == b_first[:3])
+                        if same_token or same_fwd_prefix:
+                            batch_key = bk
+                            existing = bv
+                            break
+
                 if existing:
                     old_task = existing.get("task")
                     if old_task and not old_task.done():
                         old_task.cancel()
-                    existing["items"].append(item_entry)
+                    # Avoid duplicate link entries inside the same combined post
+                    if all(it.get("file_path") != file_path for it in existing["items"]):
+                        existing["items"].append(item_entry)
+                    existing.setdefault("source_messages", []).append(message)
                     count = len(existing["items"])
                     status_to_edit = existing.get("status_message")
                     if status_to_edit is not None:
@@ -1640,6 +1808,9 @@ async def file_handler(client: Client, message: Message):
                         "anchor_message": message,
                         "status_message": None,
                         "items": [item_entry],
+                        "source_messages": [message],
+                        "first_token": first_token,
+                        "fwd_chat_id": fwd_chat_id,
                         "task": None,
                     }
                     PENDING_MOVIE_BATCHES[batch_key] = batch_data
@@ -1647,7 +1818,7 @@ async def file_handler(client: Client, message: Message):
             if is_new_batch:
                 status_msg = await safe_reply_text(
                     message,
-                    f"⏳ Added **1** quality file ({formatted_size}) for `{clean_title or file_name}`... waiting {wait_sec}s for more qualities (480p/720p/1080p)!"
+                    f"⏳ Added **1** quality/episode ({formatted_size}) for `{clean_title or file_name}`... waiting {wait_sec}s to group all qualities under ONE poster!"
                 )
                 async with _BATCH_LOCK:
                     if batch_key in PENDING_MOVIE_BATCHES:
@@ -1661,7 +1832,7 @@ async def file_handler(client: Client, message: Message):
                 try:
                     await safe_edit_text(
                         status_to_edit,
-                        f"⏳ Added **{count}** quality file(s) for `{clean_title or file_name}`... waiting {wait_sec}s for more qualities!"
+                        f"⏳ Added **{count}** quality/episode file(s) for `{clean_title or file_name}`... grouping all under ONE poster!"
                     )
                 except Exception:
                     pass
@@ -1746,6 +1917,12 @@ async def file_handler(client: Client, message: Message):
     except Exception as e:
         logger.error(f"Error handling file upload in bot mode: {e}")
         await safe_reply_text(message, f"❌ **Upload Failed:** `{str(e)}`")
+    finally:
+        rem = _ACTIVE_UPLOADS.get(user_id, 1) - 1
+        if rem <= 0:
+            _ACTIVE_UPLOADS.pop(user_id, None)
+        else:
+            _ACTIVE_UPLOADS[user_id] = rem
 
 
 async def start_bot_mode(d, b):
