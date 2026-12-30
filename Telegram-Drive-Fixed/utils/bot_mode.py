@@ -151,7 +151,9 @@ You can use this bot to upload/index files directly to your TG Drive website and
 
 SET_FOLDER_PATH_CACHE = {}  # Cache to store folder paths for callback selection
 PENDING_MOVIE_BATCHES = {}  # (user_id, batch_key) -> {"items": [...], "task": Task, ...}
-_ACTIVE_UPLOADS = {}  # user_id -> count of in-flight copy/index operations
+_ACTIVE_UPLOADS = {}  # user_id/chat_id -> count of in-flight copy/index operations
+_IN_FLIGHT_FILES = set()  # active unique_id/sig/msg keys to prevent private+channel race duplicates
+_IN_FLIGHT_LOCK = asyncio.Lock()
 _BATCH_LOCK = asyncio.Lock()
 _POST_CHANNEL_LOCK = asyncio.Lock()
 _COPY_SEMAPHORE = asyncio.Semaphore(4)
@@ -326,10 +328,58 @@ def _get_store_channels() -> list:
     return chs
 
 
+def _make_inflight_keys(unique_id=None, name: str = "", size: int = 0, chat_id=None, msg_id=None) -> set:
+    keys = set()
+    if unique_id:
+        keys.add(f"uid:{str(unique_id).strip()}")
+    clean_name = (name or "").strip().lower()
+    clean_size = int(size or 0)
+    if clean_name and clean_size > 0:
+        keys.add(f"sig:{clean_name}|{clean_size}")
+    if chat_id is not None and msg_id is not None:
+        keys.add(f"msg:{chat_id}:{int(msg_id)}")
+    return keys
+
+
+async def _try_claim_inflight(keys: set) -> bool:
+    if not keys:
+        return True
+    async with _IN_FLIGHT_LOCK:
+        if any(k in _IN_FLIGHT_FILES for k in keys):
+            return False
+        _IN_FLIGHT_FILES.update(keys)
+        return True
+
+
+async def _release_inflight(keys: set) -> None:
+    if not keys:
+        return
+    async with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT_FILES.difference_update(keys)
+
+
 def _is_configured_store_channel(chat) -> bool:
-    chat_s = str(chat).strip().lower()
+    if chat is None:
+        return False
+    candidates = set()
+    if hasattr(chat, "id") or hasattr(chat, "username"):
+        cid = getattr(chat, "id", None)
+        if cid is not None:
+            candidates.add(str(cid).strip().lower())
+        uname = getattr(chat, "username", None)
+        if uname:
+            u_clean = str(uname).strip().lower().lstrip("@")
+            candidates.add(u_clean)
+            candidates.add(f"@{u_clean}")
+    else:
+        raw = str(chat).strip().lower()
+        if raw:
+            candidates.add(raw)
+            candidates.add(raw.lstrip("@"))
+            candidates.add(f"@{raw.lstrip('@')}")
     for ch in _get_store_channels():
-        if str(ch).strip().lower() == chat_s:
+        ch_s = str(ch).strip().lower()
+        if ch_s in candidates or ch_s.lstrip("@") in candidates:
             return True
     return False
 
@@ -920,6 +970,8 @@ async def shortener_handler(client: Client, message: Message):
         warnings.append("⚠️ `HOW_TO_DOWNLOAD_URL` is still placeholder `yourchannel` — replace or remove it!")
     if any(str(c) == "-1001234567890" for c in post_channels):
         warnings.append("⚠️ `POST_CHANNEL` is still placeholder `-1001234567890` — set your real channel ID!")
+    if link_type == "download":
+        warnings.append("⚠️ `SHORTEN_LINK_TYPE=download` is active on Koyeb — links will direct-download! Set `SHORTEN_LINK_TYPE=stream` (or delete it) and redeploy so shortener opens the Play + Download page.")
 
     text = (
         "🔗 **Shortener, Store Channels & Bot Settings**\n"
@@ -937,6 +989,7 @@ async def shortener_handler(client: Client, message: Message):
         f"• **How to Download URL:** `{how_to or 'Not set'}`\n"
         f"• **Multi-Quality Group Wait:** `{wait_sec}s` (`MOVIE_BATCH_WAIT`)\n"
         f"• **Auto-Post Channel(s):** `{post_ch_text}`\n"
+        f"• **Store Auto-Add & Anti-Duplicate:** `✅ Active (Zero-Copy + No Duplicate Posts)`\n"
         f"• **Bulk Index Batch / Save:** `{idx_batch}` msgs / every `{idx_save}` files\n"
     )
     if warnings:
@@ -1079,8 +1132,31 @@ async def _flush_movie_batch(batch_key: tuple):
         return
 
     anchor_msg: Message = batch["anchor_message"]
-    status_msg: Message = batch["status_message"]
-    items: list = batch["items"]
+    status_msg: Message = batch.get("status_message")
+    is_channel_source: bool = bool(batch.get("is_channel_source", False))
+    notify_admin_id = batch.get("notify_admin_id")
+    drive = ensure_drive_data()
+
+    # Filter out any items that were already posted (persists across restarts)
+    raw_items: list = batch["items"]
+    items = [
+        it for it in raw_items
+        if not drive.is_file_posted(
+            msg_id=it.get("msg_id"),
+            chat_id=it.get("chat_id"),
+            unique_id=it.get("unique_id"),
+            name=it.get("file_name"),
+            size=it.get("file_size"),
+        )
+    ]
+    if not items:
+        if status_msg is not None:
+            try:
+                await safe_edit_text(status_msg, "⏭️ Already posted — skipped duplicate post.")
+            except Exception:
+                pass
+        return
+
     source_messages: list = batch.get("source_messages") or [anchor_msg]
     base_url = get_base_url()
     how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
@@ -1088,10 +1164,11 @@ async def _flush_movie_batch(batch_key: tuple):
     temp_poster_path = ""
 
     try:
-        await safe_edit_text(
-            status_msg,
-            f"⏳ Preparing movie poster & shortening {len(items)} link(s)..."
-        )
+        if status_msg is not None:
+            await safe_edit_text(
+                status_msg,
+                f"⏳ Preparing movie poster & shortening {len(items)} link(s)..."
+            )
 
         # Fetch IMDb info once using the first file's name (+ caption fallback hint)
         imdb_info = None
@@ -1267,31 +1344,64 @@ async def _flush_movie_batch(batch_key: tuple):
         poster, temp_poster_path = await _resolve_batch_poster(imdb_poster_url, source_messages)
 
         sent_photo = False
-        if poster:
-            try:
-                if len(full_caption) <= 1024:
-                    await _run_with_floodwait(
-                        lambda: anchor_msg.reply_photo(
-                            photo=poster,
-                            caption=full_caption,
-                            parse_mode=ParseMode.HTML,
+        sent_to_bot = False
+        if not is_channel_source:
+            if poster:
+                try:
+                    if len(full_caption) <= 1024:
+                        await _run_with_floodwait(
+                            lambda: anchor_msg.reply_photo(
+                                photo=poster,
+                                caption=full_caption,
+                                parse_mode=ParseMode.HTML,
+                            )
                         )
-                    )
-                else:
-                    await _run_with_floodwait(
-                        lambda: anchor_msg.reply_photo(
-                            photo=poster,
-                            caption=header_caption[:1024],
-                            parse_mode=ParseMode.HTML,
+                    else:
+                        await _run_with_floodwait(
+                            lambda: anchor_msg.reply_photo(
+                                photo=poster,
+                                caption=header_caption[:1024],
+                                parse_mode=ParseMode.HTML,
+                            )
                         )
-                    )
-                    await safe_reply_text(anchor_msg, links_text, parse_mode=ParseMode.HTML)
-                sent_photo = True
-            except Exception as e:
-                logger.warning(f"Could not reply with movie poster photo: {e}")
+                        await safe_reply_text(anchor_msg, links_text, parse_mode=ParseMode.HTML)
+                    sent_photo = True
+                    sent_to_bot = True
+                except Exception as e:
+                    logger.warning(f"Could not reply with movie poster photo: {e}")
 
-        if not sent_photo:
-            await safe_edit_text(status_msg, full_caption, parse_mode=ParseMode.HTML)
+            if not sent_photo and status_msg is not None:
+                await safe_edit_text(status_msg, full_caption, parse_mode=ParseMode.HTML)
+                sent_to_bot = True
+        elif notify_admin_id:
+            # Store channel auto-add: never clutter STORAGE_CHANNEL; send a copy privately to primary admin
+            try:
+                if poster:
+                    if len(full_caption) <= 1024:
+                        await _run_with_floodwait(
+                            lambda: main_bot.send_photo(
+                                chat_id=notify_admin_id,
+                                photo=poster,
+                                caption=full_caption,
+                                parse_mode=ParseMode.HTML,
+                            )
+                        )
+                    else:
+                        await _run_with_floodwait(
+                            lambda: main_bot.send_photo(
+                                chat_id=notify_admin_id,
+                                photo=poster,
+                                caption=header_caption[:1024],
+                                parse_mode=ParseMode.HTML,
+                            )
+                        )
+                        await _send_text_to_chat(notify_admin_id, links_text, parse_mode=ParseMode.HTML)
+                    sent_photo = True
+                else:
+                    await _send_text_to_chat(notify_admin_id, full_caption, parse_mode=ParseMode.HTML)
+                sent_to_bot = True
+            except Exception as notify_err:
+                logger.warning(f"Could not send store-channel post copy to admin {notify_admin_id}: {notify_err}")
 
         # Auto-post to configured Telegram channel(s) using the SAME reliable poster & ALL qualities together
         posted_count, failed_channels = await _post_to_channels(
@@ -1303,8 +1413,22 @@ async def _flush_movie_batch(batch_key: tuple):
             parse_mode=ParseMode.HTML,
         )
 
+        # Persist posted fingerprints so these files are NEVER auto-posted twice (even after restart)
+        if sent_to_bot or posted_count > 0:
+            for it in items:
+                drive.mark_file_posted(
+                    msg_id=it.get("msg_id"),
+                    chat_id=it.get("chat_id"),
+                    unique_id=it.get("unique_id"),
+                    name=it.get("file_name"),
+                    size=it.get("file_size"),
+                )
+            _schedule_debounced_save(delay=2.0)
+
         # Build concise admin-only diagnostics (never added to the channel post)
         diag_notes = []
+        if is_channel_source:
+            diag_notes.append(f"📥 Auto-added **{len(items)}** new file(s) from Store Channel (zero-copy).")
         if "your-app.koyeb.app" in base_url.lower():
             diag_notes.append("⚠️ `WEBSITE_URL` is still placeholder `your-app.koyeb.app` — set your real Koyeb URL.")
         if shorten_errors:
@@ -1319,17 +1443,23 @@ async def _flush_movie_batch(batch_key: tuple):
 
         if diag_notes:
             diag_text = "\n".join(diag_notes)
-            if sent_photo:
+            if is_channel_source:
+                if notify_admin_id:
+                    try:
+                        await _send_text_to_chat(notify_admin_id, diag_text)
+                    except Exception:
+                        pass
+            elif sent_photo and status_msg is not None:
                 try:
                     await safe_edit_text(status_msg, diag_text)
                 except Exception:
                     pass
-            else:
+            elif anchor_msg is not None:
                 try:
                     await safe_reply_text(anchor_msg, diag_text)
                 except Exception:
                     pass
-        elif sent_photo:
+        elif sent_photo and status_msg is not None:
             try:
                 await status_msg.delete()
             except Exception:
@@ -1337,7 +1467,11 @@ async def _flush_movie_batch(batch_key: tuple):
 
     except Exception as e:
         logger.error(f"Error flushing movie batch: {e}")
-        await safe_edit_text(status_msg, f"❌ **Post Generation Failed:** `{str(e)}`")
+        if status_msg is not None:
+            try:
+                await safe_edit_text(status_msg, f"❌ **Post Generation Failed:** `{str(e)}`")
+            except Exception:
+                pass
     finally:
         if temp_poster_path and os.path.exists(temp_poster_path):
             try:
@@ -1693,6 +1827,7 @@ async def file_handler(client: Client, message: Message):
         return
 
     _ACTIVE_UPLOADS[user_id] = _ACTIVE_UPLOADS.get(user_id, 0) + 1
+    in_flight_keys = set()
     try:
         drive = ensure_drive_data()
         src_media = get_media_from_message(message)
@@ -1703,49 +1838,74 @@ async def file_handler(client: Client, message: Message):
         current_folder = getattr(BOT_MODE, "current_folder", "/") if BOT_MODE else "/"
         current_folder_name = getattr(BOT_MODE, "current_folder_name", "/ (root directory)") if BOT_MODE else "/ (root directory)"
 
-        existing_path = drive.find_duplicate_path(unique_id=src_uid, name=src_name, size=src_size) if src_media else None
-        if existing_path:
-            file_name = src_name
-            file_size = src_size
-            formatted_size = format_bytes(file_size)
-            file_path = existing_path
-        else:
-            # Copy file to storage channel safely with FloodWait retry & bounded concurrency
-            copied_message = await _copy_with_retry(message, config.STORAGE_CHANNEL, max_retries=5)
-            media = get_media_from_message(copied_message)
+        if not src_media:
+            await safe_reply_text(message, "❌ Could not read media from message.")
+            return
 
-            if not media:
-                await safe_reply_text(message, "❌ Could not read media from message.")
-                return
-
-            file_name = get_name(copied_message)
-            file_size = getattr(media, "file_size", 0) or 0
-            unique_id = getattr(media, "file_unique_id", None) or src_uid
-            formatted_size = format_bytes(file_size)
-
-            new_file_item = drive.new_file(
-                current_folder,
-                file_name,
-                copied_message.id,
-                file_size,
-                save_now=False,
-                chat_id=config.STORAGE_CHANNEL,
-                unique_id=unique_id,
+        # Strict anti-duplicate: never add OR re-post a file that already exists
+        existing_path = drive.find_duplicate_path(unique_id=src_uid, name=src_name, size=src_size)
+        if existing_path or drive.is_file_posted(unique_id=src_uid, name=src_name, size=src_size):
+            await safe_reply_text(
+                message,
+                f"⏭️ **Already added — skipped (no duplicate add/post):**\n`{src_name}`"
             )
-            _schedule_debounced_save(delay=3.0)
+            return
 
-            file_id = new_file_item.id if new_file_item else getattr(new_file_item, "id", None)
-            raw_folder = current_folder.strip("/")
-            file_path = "/" + (raw_folder + "/" + file_id if raw_folder else file_id)
+        # Acquire in-flight lock BEFORE copying so store_channel_auto_handler never double-adds/posts
+        in_flight_keys = _make_inflight_keys(unique_id=src_uid, name=src_name, size=src_size)
+        claimed = await _try_claim_inflight(in_flight_keys)
+        if not claimed:
+            await safe_reply_text(
+                message,
+                f"⏳ **Already processing — skipped duplicate:**\n`{src_name}`"
+            )
+            return
+
+        # Re-check after claiming lock to close any race window
+        if drive.find_duplicate_path(unique_id=src_uid, name=src_name, size=src_size):
+            await safe_reply_text(
+                message,
+                f"⏭️ **Already added — skipped (no duplicate add/post):**\n`{src_name}`"
+            )
+            return
+
+        # Copy file to storage channel safely with FloodWait retry & bounded concurrency
+        copied_message = await _copy_with_retry(message, config.STORAGE_CHANNEL, max_retries=5)
+        media = get_media_from_message(copied_message)
+
+        if not media:
+            await safe_reply_text(message, "❌ Could not read media from message.")
+            return
+
+        file_name = get_name(copied_message)
+        file_size = getattr(media, "file_size", 0) or 0
+        unique_id = getattr(media, "file_unique_id", None) or src_uid
+        formatted_size = format_bytes(file_size)
+
+        new_file_item = drive.new_file(
+            current_folder,
+            file_name,
+            copied_message.id,
+            file_size,
+            save_now=False,
+            chat_id=config.STORAGE_CHANNEL,
+            unique_id=unique_id,
+        )
+        _schedule_debounced_save(delay=3.0)
+
+        file_id = new_file_item.id if new_file_item else getattr(new_file_item, "id", None)
+        raw_folder = current_folder.strip("/")
+        file_path = "/" + (raw_folder + "/" + file_id if raw_folder else file_id)
 
         base_url = get_base_url()
         video_exts = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".ogv", ".m4v", ".flv", ".wmv")
         audio_exts = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
         lower_name = file_name.lower()
-        is_video = lower_name.endswith(video_exts) or bool(getattr(message, "video", None))
-        is_streamable = is_video or lower_name.endswith(audio_exts)
+        doc_mime = (getattr(getattr(message, "document", None), "mime_type", "") or "").lower()
+        is_video = lower_name.endswith(video_exts) or bool(getattr(message, "video", None)) or doc_mime.startswith("video/")
+        is_streamable = is_video or lower_name.endswith(audio_exts) or doc_mime.startswith("audio/")
 
-        # &download=1 forces Content-Disposition: attachment so download starts directly after shortener finishes
+        # &download=1 forces Content-Disposition: attachment so download starts directly when requested
         download_url = f"{base_url}/file?path={file_path}&download=1" if base_url else ""
         stream_url = f"{base_url}/stream?path={file_path}" if base_url else ""
         folder_url = f"{base_url}/?path={current_folder}" if base_url else ""
@@ -1769,6 +1929,9 @@ async def file_handler(client: Client, message: Message):
                 "download_url": download_url,
                 "stream_url": stream_url,
                 "folder_url": folder_url,
+                "chat_id": config.STORAGE_CHANNEL,
+                "msg_id": copied_message.id,
+                "unique_id": unique_id,
             }
 
             wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
@@ -1890,8 +2053,12 @@ async def file_handler(client: Client, message: Message):
             # No inline buttons — clean bold HTML text links only
             await safe_edit_text(status_msg, reply_text, parse_mode=ParseMode.HTML)
 
-            # Auto-post non-video file to configured POST_CHANNEL(s) without buttons
-            posted_count, failed_channels = await _post_to_channels(full_caption=reply_text, reply_markup=None, parse_mode=ParseMode.HTML)
+            # Auto-post non-video file to configured POST_CHANNEL(s) without buttons (skip if already posted)
+            posted_count, failed_channels = 0, []
+            if not drive.is_file_posted(msg_id=copied_message.id, chat_id=config.STORAGE_CHANNEL, unique_id=unique_id, name=file_name, size=file_size):
+                posted_count, failed_channels = await _post_to_channels(full_caption=reply_text, reply_markup=None, parse_mode=ParseMode.HTML)
+                drive.mark_file_posted(msg_id=copied_message.id, chat_id=config.STORAGE_CHANNEL, unique_id=unique_id, name=file_name, size=file_size)
+                _schedule_debounced_save(delay=2.0)
             diag_notes = []
             if "your-app.koyeb.app" in base_url.lower():
                 diag_notes.append("⚠️ `WEBSITE_URL` is still placeholder `your-app.koyeb.app` — set your real Koyeb URL.")
@@ -1918,11 +2085,228 @@ async def file_handler(client: Client, message: Message):
         logger.error(f"Error handling file upload in bot mode: {e}")
         await safe_reply_text(message, f"❌ **Upload Failed:** `{str(e)}`")
     finally:
+        await _release_inflight(in_flight_keys)
         rem = _ACTIVE_UPLOADS.get(user_id, 1) - 1
         if rem <= 0:
             _ACTIVE_UPLOADS.pop(user_id, None)
         else:
             _ACTIVE_UPLOADS[user_id] = rem
+
+
+@main_bot.on_message(
+    filters.channel
+    & (
+        filters.document
+        | filters.video
+        | filters.audio
+        | filters.photo
+        | filters.sticker
+        | filters.voice
+        | filters.video_note
+        | filters.animation
+    )
+)
+async def store_channel_auto_handler(client: Client, message: Message):
+    """
+    Automatically indexes (zero-copy) & auto-posts any new media added directly
+    to STORAGE_CHANNEL or EXTRA_STORE_CHANNELS, with strict zero-duplicate protection.
+    """
+    global BOT_MODE
+    if not message.chat or not _is_configured_store_channel(message.chat):
+        return
+    # Skip bot's own copies / outgoing messages to prevent loops & double posts
+    if getattr(message, "outgoing", False):
+        return
+    if getattr(message, "from_user", None) and getattr(message.from_user, "is_self", False):
+        return
+
+    src_media = get_media_from_message(message)
+    if not src_media:
+        return
+
+    src_name = get_name(message) or f"file_{message.id}"
+    src_size = getattr(src_media, "file_size", 0) or 0
+    src_uid = getattr(src_media, "file_unique_id", None)
+    chat_id = message.chat.id
+    msg_id = message.id
+
+    drive = ensure_drive_data()
+    # Skip duplicates silently (never re-add or re-post)
+    if drive.has_duplicate_file(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size):
+        return
+    if drive.is_file_posted(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size):
+        return
+
+    # Guard against race with private bot file_handler copying to STORAGE_CHANNEL
+    in_flight_keys = _make_inflight_keys(
+        unique_id=src_uid, name=src_name, size=src_size, chat_id=chat_id, msg_id=msg_id
+    )
+    if not await _try_claim_inflight(in_flight_keys):
+        return
+
+    owner_key = int(chat_id)  # Negative channel ID so it never collides with private user_id
+    _ACTIVE_UPLOADS[owner_key] = _ACTIVE_UPLOADS.get(owner_key, 0) + 1
+    try:
+        # Re-check after acquiring lock
+        if drive.has_duplicate_file(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size):
+            return
+
+        current_folder = getattr(BOT_MODE, "current_folder", "/") if BOT_MODE else "/"
+        current_folder_name = getattr(BOT_MODE, "current_folder_name", "/ (root directory)") if BOT_MODE else "/ (root directory)"
+        notify_admin_id = config.TELEGRAM_ADMIN_IDS[0] if getattr(config, "TELEGRAM_ADMIN_IDS", None) else None
+
+        new_file_item = drive.new_file(
+            current_folder,
+            src_name,
+            msg_id,
+            src_size,
+            save_now=False,
+            chat_id=chat_id,
+            unique_id=src_uid,
+        )
+        _schedule_debounced_save(delay=3.0)
+
+        file_id = new_file_item.id if new_file_item else getattr(new_file_item, "id", None)
+        raw_folder = current_folder.strip("/")
+        file_path = "/" + (raw_folder + "/" + file_id if raw_folder else file_id)
+        formatted_size = format_bytes(src_size)
+        base_url = get_base_url()
+
+        video_exts = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".ogv", ".m4v", ".flv", ".wmv")
+        audio_exts = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
+        lower_name = src_name.lower()
+        doc_mime = (getattr(getattr(message, "document", None), "mime_type", "") or "").lower()
+        is_video = lower_name.endswith(video_exts) or bool(getattr(message, "video", None)) or doc_mime.startswith("video/")
+        is_streamable = is_video or lower_name.endswith(audio_exts) or doc_mime.startswith("audio/")
+
+        download_url = f"{base_url}/file?path={file_path}&download=1" if base_url else ""
+        stream_url = f"{base_url}/stream?path={file_path}" if base_url else ""
+        folder_url = f"{base_url}/?path={current_folder}" if base_url else ""
+
+        if is_video:
+            match_key = get_batch_match_key(src_name)
+            first_token = match_key.split()[0] if match_key else ""
+            fwd_chat_id = _get_forward_chat_id(message)
+            mg_id = getattr(message, "media_group_id", None)
+            batch_id = f"mg:{mg_id}" if mg_id else f"title:{match_key}"
+            batch_key = (owner_key, batch_id)
+
+            item_entry = {
+                "file_name": src_name,
+                "file_size": src_size,
+                "size_str": formatted_size,
+                "file_path": file_path,
+                "folder_name": current_folder_name,
+                "download_url": download_url,
+                "stream_url": stream_url,
+                "folder_url": folder_url,
+                "chat_id": chat_id,
+                "msg_id": msg_id,
+                "unique_id": src_uid,
+            }
+
+            async with _BATCH_LOCK:
+                existing = PENDING_MOVIE_BATCHES.get(batch_key)
+                if not existing and not mg_id:
+                    for bk, bv in PENDING_MOVIE_BATCHES.items():
+                        if bk[0] != owner_key:
+                            continue
+                        b_first = bv.get("first_token", "")
+                        b_fwd = bv.get("fwd_chat_id")
+                        same_token = bool(first_token and len(first_token) >= 3 and first_token == b_first)
+                        same_fwd_prefix = bool(fwd_chat_id and b_fwd == fwd_chat_id and first_token and b_first and first_token[:3] == b_first[:3])
+                        if same_token or same_fwd_prefix:
+                            batch_key = bk
+                            existing = bv
+                            break
+
+                if existing:
+                    old_task = existing.get("task")
+                    if old_task and not old_task.done():
+                        old_task.cancel()
+                    if all(it.get("file_path") != file_path for it in existing["items"]):
+                        existing["items"].append(item_entry)
+                    existing.setdefault("source_messages", []).append(message)
+                    existing["task"] = asyncio.create_task(_flush_movie_batch(batch_key))
+                else:
+                    batch_data = {
+                        "anchor_message": message,
+                        "status_message": None,
+                        "is_channel_source": True,
+                        "notify_admin_id": notify_admin_id,
+                        "items": [item_entry],
+                        "source_messages": [message],
+                        "first_token": first_token,
+                        "fwd_chat_id": fwd_chat_id,
+                        "task": None,
+                    }
+                    PENDING_MOVIE_BATCHES[batch_key] = batch_data
+                    batch_data["task"] = asyncio.create_task(_flush_movie_batch(batch_key))
+            return
+
+        # Non-video files added directly to store channel: shorten, auto-post & notify admin
+        if not base_url or drive.is_file_posted(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size):
+            return
+
+        shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "stream")
+        if shorten_type == "both" and is_streamable:
+            (short_dl, _, _), (short_stream, _, _) = await asyncio.gather(
+                shorten_url_with_status(download_url),
+                shorten_url_with_status(stream_url),
+            )
+        elif shorten_type == "download":
+            short_dl, _, _ = await shorten_url_with_status(download_url)
+            short_stream = stream_url if is_streamable else ""
+        elif is_streamable:
+            short_stream, _, _ = await shorten_url_with_status(stream_url)
+            short_dl = download_url
+        else:
+            short_dl, _, _ = await shorten_url_with_status(download_url)
+            short_stream = ""
+
+        how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
+        valid_howto = bool(how_to_url and "yourchannel" not in how_to_url.lower() and how_to_url.startswith(("http://", "https://")))
+
+        reply_lines = [
+            f"📄 <b>File Name:</b> <code>{html.escape(src_name)}</code>",
+            f"💾 <b>File Size:</b> <b>{html.escape(formatted_size)}</b>",
+            f"📁 <b>Folder:</b> <code>{html.escape(current_folder_name)}</code>",
+            "",
+        ]
+        if is_streamable and shorten_type == "stream":
+            reply_lines.append(f"🎬 <b>Play &amp; Download Link:</b>\n{html.escape(short_stream, quote=True)}")
+        elif is_streamable and shorten_type == "both":
+            reply_lines.append(f"🎬 <b>Play &amp; Download Link:</b>\n{html.escape(short_stream, quote=True)}")
+            reply_lines.append(f"\n⚡ <b>Direct Download Link:</b>\n{html.escape(short_dl, quote=True)}")
+        else:
+            reply_lines.append(f"⚡ <b>Direct Download Link:</b>\n{html.escape(short_dl, quote=True)}")
+        if valid_howto:
+            reply_lines.append(f"\n❓ <b>How to Download:</b>\n{html.escape(how_to_url, quote=True)}")
+        if "your-app.koyeb.app" not in base_url.lower():
+            reply_lines.append(f"\n💬 <b>Comment / Request:</b>\n{html.escape(base_url + '/comment', quote=True)}")
+        reply_text = "\n".join(reply_lines)
+
+        posted_count, _ = await _post_to_channels(full_caption=reply_text, reply_markup=None, parse_mode=ParseMode.HTML)
+        sent_admin = False
+        if notify_admin_id:
+            try:
+                await _send_text_to_chat(notify_admin_id, reply_text, parse_mode=ParseMode.HTML)
+                sent_admin = True
+            except Exception as notify_err:
+                logger.warning(f"Could not notify admin of store-channel file: {notify_err}")
+        if posted_count > 0 or sent_admin:
+            drive.mark_file_posted(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size)
+            _schedule_debounced_save(delay=2.0)
+
+    except Exception as e:
+        logger.error(f"Store channel auto-handler error: {e}")
+    finally:
+        await _release_inflight(in_flight_keys)
+        rem = _ACTIVE_UPLOADS.get(owner_key, 1) - 1
+        if rem <= 0:
+            _ACTIVE_UPLOADS.pop(owner_key, None)
+        else:
+            _ACTIVE_UPLOADS[owner_key] = rem
 
 
 async def start_bot_mode(d, b):

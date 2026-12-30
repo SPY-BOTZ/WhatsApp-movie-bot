@@ -163,11 +163,12 @@ PORT=8000
 - `/shortener <url>`
   - *Example:* `/shortener https://example.com`
   - Apne shortener ko Telegram se direct test karne ke liye (exact success/error reason dikhata hai).
-- **Direct Download + Quality Size (MB/GB) + Channel Auto-Post:**
-  - Shortener complete hone ke baad link direct download (`&download=1`) start karta hai.
+- **Play + Download Page + Quality Size (MB/GB) + Channel Auto-Post:**
+  - Shortener complete hone ke baad link **TG Drive Media Player page** (`/stream?path=...`) kholta hai jahan preview player, **Direct Download** button, aur **Telegram Connect** button milta hai (default `SHORTEN_LINK_TYPE=stream`).
   - Post clean text + poster format me aati hai (koi `#New_File_Added` ya inline buttons nahi; **IMDb Info** seedha caption text me hota hai).
   - Har quality ke side me file ka exact size MB/GB me dikhta hai (jaise `480p (450.20 MB) LINK🎥 👇`).
   - `POST_CHANNEL` set karne par har naya movie/file post automatically Telegram channel par post ho jata hai (bot ko channel me **Admin + Post Messages** permission dein).
+  - **Store Channel Auto-Add + Zero Duplicate Posts:** `STORAGE_CHANNEL` ya `EXTRA_STORE_CHANNELS` me directly koi bhi file add/forward karte hi bot use automatically zero-copy se index aur auto-post kar deta hai (bot ko store channel me Admin rakhein). Duplicate files dubara add ya post nahi hoti (restart ke baad bhi safe!).
 
 ### 6. Bulk Indexing — 1 Lakh+ Files • Zero Duplicates (New!)
 - `/index <start_msg_id> <end_msg_id>`
@@ -228,7 +229,7 @@ PORT=8000
      - `IMDB_API_KEY` (OMDb API Key — movie poster, rating & release date ke liye)
      - `SHORTENER_URL` (e.g. `https://gplinks.com/api`)
      - `SHORTENER_API` (Aapka shortener API key)
-     - `SHORTEN_LINK_TYPE` (`download` / `stream` / `both`, default: `download`)
+     - `SHORTEN_LINK_TYPE` (`stream` / `download` / `both`, default: `stream` — opens Play + Download page)
      - `HOW_TO_DOWNLOAD_URL` (Post ke niche dikhne wala How to Download link)
      - `MOVIE_BATCH_WAIT` (default: `5` seconds)
      - `POST_CHANNEL` (Auto-post channel ID `-100...` ya `@username`, comma-separated)

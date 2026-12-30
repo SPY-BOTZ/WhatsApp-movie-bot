@@ -120,6 +120,9 @@ class NewDriveData:
         self.contents = contents
         self.used_ids = used_ids
         self.bot_users = set()
+        self.posted_msg_keys = set()
+        self.posted_unique_ids = set()
+        self.posted_file_sigs = set()
         self.isUpdated = False
         self._used_ids_set = set(used_ids) if used_ids else set()
         self._indexed_msg_ids = set()
@@ -143,6 +146,12 @@ class NewDriveData:
             self.bot_users = set()
         elif not isinstance(self.bot_users, set):
             self.bot_users = set(self.bot_users)
+        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
+            val = getattr(self, attr, None)
+            if val is None:
+                setattr(self, attr, set())
+            elif not isinstance(val, set):
+                setattr(self, attr, set(val))
         self._used_ids_set = set(self.used_ids) if getattr(self, "used_ids", None) else set()
         self._indexed_msg_ids = set()
         self._indexed_unique_ids = {}
@@ -288,6 +297,62 @@ class NewDriveData:
         if msg_id is not None and _make_chat_msg_key(chat_id, msg_id) in self._indexed_msg_ids:
             return True
         return self.find_duplicate_path(msg_id=msg_id, chat_id=chat_id, unique_id=unique_id, name=name, size=size) is not None
+
+    def _ensure_posted_sets(self):
+        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
+            val = getattr(self, attr, None)
+            if val is None:
+                setattr(self, attr, set())
+            elif not isinstance(val, set):
+                setattr(self, attr, set(val))
+
+    def is_file_posted(
+        self,
+        msg_id: int = None,
+        chat_id=None,
+        unique_id: str = None,
+        name: str = None,
+        size: int = None,
+    ) -> bool:
+        """Returns True if this file was already posted (persists across restarts)."""
+        self._ensure_posted_sets()
+        if msg_id is not None and _make_chat_msg_key(chat_id, msg_id) in self.posted_msg_keys:
+            return True
+        if unique_id and str(unique_id) in self.posted_unique_ids:
+            return True
+        sig = _make_file_sig(name, size)
+        if sig and sig in self.posted_file_sigs:
+            return True
+        return False
+
+    def mark_file_posted(
+        self,
+        msg_id: int = None,
+        chat_id=None,
+        unique_id: str = None,
+        name: str = None,
+        size: int = None,
+    ) -> None:
+        """Marks a file as posted so it is never auto-posted twice."""
+        self._ensure_posted_sets()
+        changed = False
+        if msg_id is not None:
+            key = _make_chat_msg_key(chat_id, msg_id)
+            if key not in self.posted_msg_keys:
+                self.posted_msg_keys.add(key)
+                changed = True
+        if unique_id:
+            uid = str(unique_id)
+            if uid not in self.posted_unique_ids:
+                self.posted_unique_ids.add(uid)
+                changed = True
+        sig = _make_file_sig(name, size)
+        if sig and sig not in self.posted_file_sigs:
+            self.posted_file_sigs.add(sig)
+            changed = True
+        if changed:
+            self.isUpdated = True
+            self._dirty_on_disk = True
 
     def get_file_count(self) -> int:
         root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None

@@ -119,8 +119,32 @@ async def media_streamer(channel: int, message_id: int, file_name: str, request,
         message_id=message_id,
     )
 
-    mime_type = mimetypes.guess_type(file_name.lower())[0] or "application/octet-stream"
-    
+    _MEDIA_MIME_FALLBACKS = {
+        ".mkv": "video/x-matroska",
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+        ".ts": "video/mp2t",
+        ".ogv": "video/ogg",
+        ".flv": "video/x-flv",
+        ".wmv": "video/x-ms-wmv",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".wav": "audio/wav",
+        ".flac": "audio/flac",
+    }
+    lower_fname = file_name.lower()
+    mime_type = mimetypes.guess_type(lower_fname)[0]
+    if not mime_type or mime_type == "application/octet-stream":
+        for ext, mapped_mime in _MEDIA_MIME_FALLBACKS.items():
+            if lower_fname.endswith(ext):
+                mime_type = mapped_mime
+                break
+    mime_type = mime_type or "application/octet-stream"
+
     if force_download:
         disposition = "attachment"
     else:
