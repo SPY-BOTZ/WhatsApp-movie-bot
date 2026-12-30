@@ -301,29 +301,19 @@ def format_movie_batch_caption(
     entries: list,
     how_to_download_url: str = "",
     rating: str = "",
+    imdb_url: str = "",
+    comment_url: str = "",
     shorten_link_type: str = "download",
     include_header: bool = True,
     include_links: bool = True,
 ) -> str:
     """
-    Formats a clean WhatsApp / Telegram channel post matching the multi-quality template:
-    #New_File_Added ✅
-    👷 Name: ...
-    📅 Release Date: ...
-    🌳 Quality: ...
-    🍁 Audio: ...
-    🔰 All Available Links 👇
-    480p (450.20 MB) LINK🎥 👇
-    <shortened direct download link>
-    ...
-    📥 How to Download 👇
-    <url>
+    Formats a clean movie post with NO #New_File_Added header and NO inline buttons.
+    IMDb rating and IMDb Info link are shown cleanly inside the caption text.
     """
     lines = []
 
     if include_header:
-        lines.append("#New_File_Added ✅")
-        lines.append("")
         lines.append(f"👷 **Name:** {title}")
         if release_date and release_date != "N/A":
             lines.append(f"📅 **Release Date:** {release_date}")
@@ -333,6 +323,8 @@ def format_movie_batch_caption(
             lines.append(f"🍁 **Audio:** {audio}")
         if rating and rating != "N/A":
             lines.append(f"⭐ **IMDb Rating:** {rating}/10")
+        if imdb_url and imdb_url.startswith(("http://", "https://")):
+            lines.append(f"🍿 **IMDb Info:** {imdb_url}")
 
     if include_links:
         if lines:
@@ -360,12 +352,24 @@ def format_movie_batch_caption(
 
             lines.append("")
 
-        lines.append("━━━━━━━━━━━━━━")
-        if how_to_download_url and how_to_download_url.startswith(("http://", "https://")):
+        clean_howto = (how_to_download_url or "").strip()
+        is_placeholder_howto = "yourchannel" in clean_howto.lower()
+        clean_comment = (comment_url or "").strip()
+        is_placeholder_comment = "your-app.koyeb.app" in clean_comment.lower() or "your-real-app.koyeb.app" in clean_comment.lower()
+
+        show_howto = bool(clean_howto and not is_placeholder_howto and clean_howto.startswith(("http://", "https://")))
+        show_comment = bool(clean_comment and not is_placeholder_comment and clean_comment.startswith(("http://", "https://")))
+
+        if show_howto or show_comment:
+            lines.append("━━━━━━━━━━━━━━")
+        if show_howto:
             lines.append("❓ **How to Download** 👇")
-            lines.append(how_to_download_url)
-        else:
-            lines.append("❓ **How to Download:** Click any link above — download starts directly after verification!")
+            lines.append(clean_howto)
+        if show_comment:
+            if show_howto:
+                lines.append("")
+            lines.append("💬 **Comment / Request:**")
+            lines.append(clean_comment)
 
     return "\n".join(lines).strip()
 

@@ -90,21 +90,40 @@
         }
         .file-info-bar {
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
             font-size: 0.875rem;
             color: #8b949e;
-            word-break: break-all;
+            word-break: break-word;
         }
         .file-name {
             color: #f0f6fc;
             font-weight: 600;
             font-size: 1rem;
+            flex: 1 1 200px;
+        }
+        .stats-badge {
+            background: #1f2937;
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            color: #34d399;
+            border: 1px solid #374151;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+            flex-shrink: 0;
         }
         .buttons-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            display: flex;
+            flex-direction: column;
             gap: 10px;
+        }
+        .buttons-grid .action-button {
+            width: 100%;
         }
         .action-button {
             display: inline-flex;
@@ -188,9 +207,9 @@
         <div class="controls-panel">
             <div class="file-info-bar">
                 <span id="file-title" class="file-name">Loading file stream...</span>
-                <span id="file-stats-badge" style="background:#1f2937;padding:4px 12px;border-radius:20px;font-size:0.75rem;color:#34d399;border:1px solid #374151;display:inline-flex;align-items:center;gap:6px;">
+                <span id="file-stats-badge" class="stats-badge">
                     <span>👁</span>
-                    <span id="view-count">Loading views...</span>
+                    <span id="view-count">Loading...</span>
                 </span>
             </div>
 
@@ -198,20 +217,12 @@
                 <a id="btn-download" href="#" class="action-button btn-primary" download>
                     📥 Direct Download
                 </a>
-                <button type="button" class="action-button btn-secondary" onclick="copyStreamUrl()">
-                    📋 Copy Stream Link
-                </button>
-                <button type="button" class="action-button btn-secondary" onclick="copyDownloadUrl()">
-                    🔗 Copy Download Link
-                </button>
                 <a id="btn-tg-connect" href="https://t.me" target="_blank" rel="noopener noreferrer" class="action-button btn-telegram">
                     ✈️ Telegram Connect
                 </a>
             </div>
         </div>
     </div>
-
-    <div id="toast" class="toast">Link copied to clipboard!</div>
 
     <script src="https://vjs.zencdn.net/8.10.0/video.min.js"></script>
     <script>
@@ -280,9 +291,9 @@
                 document.title = decodeURIComponent(guessedName) + " - TG Drive Player";
             } catch(e) {}
 
-            // Setup buttons
+            // Setup Direct Download button
             document.getElementById('btn-download').href = downloadUrl;
-            
+
             // Setup Telegram Connect link
             fetch('/api/telegramInfo')
                 .then(res => res.json())
@@ -324,50 +335,6 @@
             document.getElementById('file-title').innerText = 'No media URL provided. Pass ?path=/folder/file or ?url=...';
         }
 
-        // Toast Notification
-        function showToast(msg) {
-            const toast = document.getElementById('toast');
-            toast.innerText = msg;
-            toast.classList.add('show');
-            setTimeout(() => {
-                toast.classList.remove('show');
-            }, 2500);
-        }
-
-        // Clipboard Helper
-        function copyText(text) {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(text).then(() => {
-                    showToast('Copied to clipboard!');
-                }).catch(() => {
-                    fallbackCopy(text);
-                });
-            } else {
-                fallbackCopy(text);
-            }
-        }
-
-        function fallbackCopy(text) {
-            const el = document.createElement('textarea');
-            el.value = text;
-            document.body.appendChild(el);
-            el.select();
-            try {
-                document.execCommand('copy');
-                showToast('Copied to clipboard!');
-            } catch (err) {
-                showToast('Failed to copy');
-            }
-            document.body.removeChild(el);
-        }
-
-        function copyStreamUrl() {
-            copyText(window.location.href);
-        }
-
-        function copyDownloadUrl() {
-            copyText(downloadUrl || window.location.href);
-        }
     </script>
 </body>
 </html>

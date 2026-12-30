@@ -75,6 +75,7 @@ Sabhi environment variables ko `.env` file mein ya Koyeb / Heroku / VPS ke Envir
 | `HOW_TO_DOWNLOAD_URL` | Optional | `https://t.me/yourchannel/10` | Tutorial/guide link shown at the bottom of movie posts under **How to Download** |
 | `MOVIE_BATCH_WAIT` | Optional | `5` | Seconds (1–30) to wait so multiple qualities (`480p`, `720p`, `1080p`) uploaded together are grouped into ONE poster post |
 | `POST_CHANNEL` | Optional | `-1001234567890` | Channel ID(s) or `@username` (comma-separated) where every new movie/file post is auto-posted (Bot must be Admin with Post Messages permission!) |
+| `COMMENT_CHANNEL` | Optional | `-1001234567890` | Channel ID / `@username` where member comments from `/comment` are delivered (default: falls back to `POST_CHANNEL`, then `STORAGE_CHANNEL`) |
 | `INDEX_BATCH_SIZE` | Optional | `200` | Messages fetched per batch during `/index` (50–200, default: `200`) |
 | `INDEX_SAVE_INTERVAL` | Optional | `1000` | Atomic `drive.data` save frequency during `/index` (default: every `1000` new files — safe for 100,000+ files) |
 | `DATABASE_BACKUP_TIME` | Optional | `60` | Backup interval in seconds (default: `60`) |
@@ -82,6 +83,7 @@ Sabhi environment variables ko `.env` file mein ya Koyeb / Heroku / VPS ke Envir
 | `PORT` | Optional | `8000` | Web server port used by `start_main.py` (default: `8000`) |
 
 ### Copy-Paste Ready Koyeb Environment Block
+> ⚠️ **Important:** Niche diye gaye example values (`your-app.koyeb.app`, `-1001234567890`, `your_shortener_api_key`, `https://t.me/yourchannel/10`) ko apni **asli values** se replace karein!
 
 ```env
 API_ID=12345678
@@ -90,7 +92,7 @@ MAIN_BOT_TOKEN=your_main_bot_token
 BOT_TOKENS=your_worker_bot_token_1,your_worker_bot_token_2
 STORAGE_CHANNEL=-1001234567890
 DATABASE_BACKUP_MSG_ID=2
-WEBSITE_URL=https://your-app.koyeb.app
+WEBSITE_URL=https://your-real-app.koyeb.app
 TELEGRAM_ADMIN_IDS=123456789
 ADMIN_PASSWORD=admin
 ENABLE_IMDB=True
@@ -101,6 +103,7 @@ SHORTEN_LINK_TYPE=download
 HOW_TO_DOWNLOAD_URL=https://t.me/yourchannel/10
 MOVIE_BATCH_WAIT=5
 POST_CHANNEL=-1001234567890
+COMMENT_CHANNEL=-1001234567890
 INDEX_BATCH_SIZE=200
 INDEX_SAVE_INTERVAL=1000
 DATABASE_BACKUP_TIME=60
@@ -128,13 +131,9 @@ PORT=8000
 - Automatic on file upload:
   - Jab bhi aap koi video ya movie file (`.mkv`, `.mp4`, etc.) bhejenge, bot automatically title aur year pehchan kar:
     - 🖼 **Official Movie Poster Photo**
-    - ⭐ **IMDb Rating**
-    - 🎭 **Genre & Runtime**
-    - 🎬 **Director & Cast**
-    - 📖 **Plot Storyline**
-    - 📥 **Direct Download Button**
-    - 🎬 **Stream Online Button**
-    - 🍿 **IMDb Web Page Button**
+    - ⭐ **IMDb Rating** & 🍿 **IMDb Info URL** (caption text ke andar, button nahi!)
+    - 📅 **Release Date, Quality, Audio**
+    - 🔗 **Shortened Direct Download Links + File Size (MB/GB)** (no buttons, clean text post)
 - Manual Command:
   - `/imdb <Movie or Series Name>`
   - *Example:* `/imdb Inception 2010`
@@ -156,13 +155,14 @@ PORT=8000
 
 ### 5. URL Shortener, Auto-Post & Multi-Quality Movie Posts (New!)
 - `/shortener`
-  - Dikhata hai ki `SHORTENER_URL`, `SHORTENER_API`, `SHORTEN_LINK_TYPE`, `HOW_TO_DOWNLOAD_URL`, `MOVIE_BATCH_WAIT`, `POST_CHANNEL`, aur bulk index settings configured hain ya nahi (API key kabhi show nahi hoti).
+  - Dikhata hai ki `WEBSITE_URL`, `SHORTENER_URL`, `SHORTENER_API`, `SHORTEN_LINK_TYPE`, `HOW_TO_DOWNLOAD_URL`, `MOVIE_BATCH_WAIT`, `POST_CHANNEL`, aur bulk index settings configured hain ya nahi (API key kabhi show nahi hoti).
 - `/shortener <url>`
   - *Example:* `/shortener https://example.com`
-  - Apne shortener ko Telegram se direct test karne ke liye.
+  - Apne shortener ko Telegram se direct test karne ke liye (exact success/error reason dikhata hai).
 - **Direct Download + Quality Size (MB/GB) + Channel Auto-Post:**
   - Shortener complete hone ke baad link direct download (`&download=1`) start karta hai.
-  - Har quality ke side me file ka exact size MB/GB me dikhta hai (jaise `480p (450.20 MB) LINK🎥 👇`, button: `📥 480p • 450.20 MB`).
+  - Post clean text + poster format me aati hai (koi `#New_File_Added` ya inline buttons nahi; **IMDb Info** seedha caption text me hota hai).
+  - Har quality ke side me file ka exact size MB/GB me dikhta hai (jaise `480p (450.20 MB) LINK🎥 👇`).
   - `POST_CHANNEL` set karne par har naya movie/file post automatically Telegram channel par post ho jata hai (bot ko channel me **Admin + Post Messages** permission dein).
 
 ### 6. Bulk Indexing — 1 Lakh+ Files Error-Free (New!)

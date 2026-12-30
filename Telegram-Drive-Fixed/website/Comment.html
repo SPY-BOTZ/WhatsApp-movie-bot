@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Member Comment & Request - TG Drive</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+        body {
+            background-color: #0d1117;
+            color: #e6edf3;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 20px 16px;
+        }
+        .header {
+            width: 100%;
+            max-width: 520px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 16px;
+            gap: 12px;
+        }
+        .title {
+            font-size: 1.15rem;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: #58a6ff;
+        }
+        .back-link {
+            color: #8b949e;
+            text-decoration: none;
+            font-size: 0.85rem;
+            padding: 6px 12px;
+            border-radius: 6px;
+            background: #161b22;
+            border: 1px solid #30363d;
+            white-space: nowrap;
+            transition: all 0.2s;
+        }
+        .back-link:hover {
+            color: #ffffff;
+            border-color: #8b949e;
+        }
+        .card {
+            width: 100%;
+            max-width: 520px;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 24px 20px;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+        }
+        .step-label {
+            font-size: 0.78rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            color: #58a6ff;
+            margin-bottom: 6px;
+        }
+        .card h1 {
+            font-size: 1.25rem;
+            font-weight: 700;
+            color: #f0f6fc;
+            margin-bottom: 6px;
+        }
+        .subtitle {
+            font-size: 0.875rem;
+            color: #8b949e;
+            margin-bottom: 20px;
+            line-height: 1.45;
+        }
+        .field {
+            margin-bottom: 16px;
+        }
+        label {
+            display: block;
+            font-size: 0.85rem;
+            font-weight: 600;
+            color: #c9d1d9;
+            margin-bottom: 6px;
+        }
+        input, textarea {
+            width: 100%;
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            color: #f0f6fc;
+            font-family: inherit;
+            font-size: 0.92rem;
+            padding: 11px 13px;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+        input:focus, textarea:focus {
+            border-color: #58a6ff;
+        }
+        textarea {
+            min-height: 120px;
+            resize: vertical;
+            line-height: 1.45;
+        }
+        .char-row {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.78rem;
+            color: #8b949e;
+            margin-top: 4px;
+        }
+        .btn {
+            width: 100%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 12px 16px;
+            font-size: 0.92rem;
+            font-weight: 600;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .btn-primary {
+            background: #238636;
+            color: #ffffff;
+        }
+        .btn-primary:hover:not(:disabled) {
+            background: #2ea043;
+        }
+        .btn-primary:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+        .btn-telegram {
+            background: #229ED9;
+            color: #ffffff;
+            margin-top: 10px;
+            text-decoration: none;
+        }
+        .btn-telegram:hover {
+            background: #1a8cc2;
+        }
+        .profile-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 10px;
+            padding: 12px 14px;
+            margin-bottom: 18px;
+        }
+        .profile-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-width: 0;
+        }
+        .avatar {
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            background: #1f6feb;
+            color: #ffffff;
+            font-weight: 700;
+            font-size: 1rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .profile-meta {
+            min-width: 0;
+        }
+        .profile-name {
+            font-size: 0.92rem;
+            font-weight: 600;
+            color: #f0f6fc;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .profile-email {
+            font-size: 0.78rem;
+            color: #8b949e;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .edit-btn {
+            background: #21262d;
+            color: #c9d1d9;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 6px 10px;
+            font-size: 0.78rem;
+            font-weight: 600;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .edit-btn:hover {
+            background: #30363d;
+            color: #ffffff;
+        }
+        .alert {
+            display: none;
+            margin-top: 14px;
+            padding: 10px 13px;
+            border-radius: 8px;
+            font-size: 0.85rem;
+            line-height: 1.4;
+        }
+        .alert.show {
+            display: block;
+        }
+        .alert-success {
+            background: rgba(35, 134, 54, 0.16);
+            border: 1px solid #2ea043;
+            color: #3fb950;
+        }
+        .alert-error {
+            background: rgba(248, 81, 73, 0.14);
+            border: 1px solid #f85149;
+            color: #ff7b72;
+        }
+        .hidden {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div class="title">
+            <span>💬</span>
+            <span>Member Comment Box</span>
+        </div>
+        <a href="/" class="back-link">← Back to Drive</a>
+    </div>
+
+    <div class="card">
+        <!-- Step 1: Member Profile -->
+        <section id="profile-step">
+            <div class="step-label">Step 1 of 2 • Member Profile</div>
+            <h1>Apna Profile Banayein</h1>
+            <p class="subtitle">Comment ya movie request bhejne ke liye pehle apna Name aur Gmail enter karein.</p>
+
+            <form id="profile-form" novalidate>
+                <div class="field">
+                    <label for="member-name">Member Name</label>
+                    <input id="member-name" type="text" placeholder="Enter your full name" maxlength="80" autocomplete="name" required>
+                </div>
+                <div class="field">
+                    <label for="member-email">Gmail Address</label>
+                    <input id="member-email" type="email" placeholder="yourname@gmail.com" maxlength="120" autocomplete="email" required>
+                </div>
+                <button type="submit" class="btn btn-primary">Continue to Comment Box →</button>
+            </form>
+            <div id="profile-alert" class="alert"></div>
+        </section>
+
+        <!-- Step 2: Comment Box -->
+        <section id="comment-step" class="hidden">
+            <div class="step-label">Step 2 of 2 • Send Comment</div>
+            <h1>Comment / Request</h1>
+
+            <div class="profile-bar">
+                <div class="profile-left">
+                    <div id="profile-avatar" class="avatar">M</div>
+                    <div class="profile-meta">
+                        <div id="display-name" class="profile-name">Member</div>
+                        <div id="display-email" class="profile-email">member@gmail.com</div>
+                    </div>
+                </div>
+                <button id="edit-profile-btn" type="button" class="edit-btn">Edit</button>
+            </div>
+
+            <form id="comment-form" novalidate>
+                <div class="field">
+                    <label for="movie-input">Movie / Topic (Optional)</label>
+                    <input id="movie-input" type="text" placeholder="e.g. Nishaanchi 2 (2025)" maxlength="120">
+                </div>
+                <div class="field">
+                    <label for="comment-input">Your Comment / Message</label>
+                    <textarea id="comment-input" placeholder="Apna comment, feedback, ya movie request likhein..." maxlength="1000" required></textarea>
+                    <div class="char-row">
+                        <span>Direct Telegram channel par bheja jayega</span>
+                        <span id="char-count">0 / 1000</span>
+                    </div>
+                </div>
+                <button id="send-btn" type="submit" class="btn btn-primary">📨 Send Comment</button>
+            </form>
+
+            <a id="tg-link" href="https://t.me" target="_blank" rel="noopener noreferrer" class="btn btn-telegram">
+                ✈️ Telegram Connect
+            </a>
+
+            <div id="comment-alert" class="alert"></div>
+        </section>
+    </div>
+
+    <script>
+        const STORAGE_KEY = 'tg_drive_member_profile';
+        const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+        const profileStep = document.getElementById('profile-step');
+        const commentStep = document.getElementById('comment-step');
+        const profileForm = document.getElementById('profile-form');
+        const commentForm = document.getElementById('comment-form');
+        const nameInput = document.getElementById('member-name');
+        const emailInput = document.getElementById('member-email');
+        const movieInput = document.getElementById('movie-input');
+        const commentInput = document.getElementById('comment-input');
+        const charCount = document.getElementById('char-count');
+        const sendBtn = document.getElementById('send-btn');
+        const editBtn = document.getElementById('edit-profile-btn');
+        const profileAlert = document.getElementById('profile-alert');
+        const commentAlert = document.getElementById('comment-alert');
+        const displayName = document.getElementById('display-name');
+        const displayEmail = document.getElementById('display-email');
+        const profileAvatar = document.getElementById('profile-avatar');
+
+        function showAlert(el, message, type) {
+            el.textContent = message;
+            el.className = 'alert show ' + (type === 'success' ? 'alert-success' : 'alert-error');
+        }
+
+        function clearAlert(el) {
+            el.textContent = '';
+            el.className = 'alert';
+        }
+
+        function loadProfile() {
+            try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.name && parsed.email) {
+                    return { name: String(parsed.name), email: String(parsed.email) };
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function saveProfile(name, email) {
+            const profile = { name, email };
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
+            } catch (e) {}
+            return profile;
+        }
+
+        function showCommentStep(profile) {
+            displayName.textContent = profile.name;
+            displayEmail.textContent = profile.email;
+            profileAvatar.textContent = (profile.name.trim()[0] || 'M').toUpperCase();
+            profileStep.classList.add('hidden');
+            commentStep.classList.remove('hidden');
+            clearAlert(profileAlert);
+        }
+
+        function showProfileStep(profile) {
+            if (profile) {
+                nameInput.value = profile.name;
+                emailInput.value = profile.email;
+            }
+            commentStep.classList.add('hidden');
+            profileStep.classList.remove('hidden');
+            clearAlert(commentAlert);
+        }
+
+        // Pre-fill movie name from query parameter if provided
+        const params = new URLSearchParams(window.location.search);
+        const movieParam = params.get('movie');
+        if (movieParam) {
+            movieInput.value = movieParam.slice(0, 120);
+        }
+
+        // Populate Telegram Connect link
+        fetch('/api/telegramInfo')
+            .then(r => r.json())
+            .then(data => {
+                if (data && data.bot_url) {
+                    document.getElementById('tg-link').href = data.bot_url;
+                }
+            })
+            .catch(() => {});
+
+        // Restore saved member profile if available
+        let currentProfile = loadProfile();
+        if (currentProfile) {
+            showCommentStep(currentProfile);
+        }
+
+        commentInput.addEventListener('input', () => {
+            charCount.textContent = commentInput.value.length + ' / 1000';
+        });
+
+        profileForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            clearAlert(profileAlert);
+            const name = nameInput.value.trim();
+            const email = emailInput.value.trim().toLowerCase();
+
+            if (name.length < 2) {
+                showAlert(profileAlert, 'Please enter your Member Name (minimum 2 characters).', 'error');
+                nameInput.focus();
+                return;
+            }
+            if (!EMAIL_RE.test(email)) {
+                showAlert(profileAlert, 'Please enter a valid Gmail address (e.g. yourname@gmail.com).', 'error');
+                emailInput.focus();
+                return;
+            }
+
+            currentProfile = saveProfile(name, email);
+            showCommentStep(currentProfile);
+            commentInput.focus();
+        });
+
+        editBtn.addEventListener('click', () => {
+            showProfileStep(currentProfile);
+            nameInput.focus();
+        });
+
+        commentForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            clearAlert(commentAlert);
+
+            if (!currentProfile) {
+                showProfileStep(null);
+                return;
+            }
+
+            const comment = commentInput.value.trim();
+            const movie = movieInput.value.trim();
+
+            if (comment.length < 2) {
+                showAlert(commentAlert, 'Please write a comment before sending.', 'error');
+                commentInput.focus();
+                return;
+            }
+
+            sendBtn.disabled = true;
+            sendBtn.textContent = '⏳ Sending...';
+
+            try {
+                const res = await fetch('/api/comment', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: currentProfile.name,
+                        email: currentProfile.email,
+                        movie,
+                        comment,
+                    }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok && data.status === 'ok') {
+                    commentInput.value = '';
+                    charCount.textContent = '0 / 1000';
+                    showAlert(commentAlert, '✅ Aapka comment Telegram channel par successfully send ho gaya!', 'success');
+                } else {
+                    showAlert(commentAlert, '❌ ' + (data.message || 'Comment send nahi hua. Thodi der baad try karein.'), 'error');
+                }
+            } catch (err) {
+                showAlert(commentAlert, '❌ Network error. Please try again.', 'error');
+            } finally {
+                sendBtn.disabled = false;
+                sendBtn.textContent = '📨 Send Comment';
+            }
+        });
+    </script>
+</body>
+</html>

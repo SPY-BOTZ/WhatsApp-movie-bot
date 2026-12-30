@@ -15,7 +15,11 @@ from utils.extra import auto_ping_website, convert_class_to_dict, reset_cache_di
 from utils.streamer import media_streamer
 from utils.uploader import start_file_uploader
 from utils.logger import Logger
+import html
+import re
+import time
 import urllib.parse
+from datetime import datetime
 
 
 # Startup Event
@@ -78,6 +82,11 @@ async def health_check():
 @app.api_route("/stream", methods=["GET", "HEAD"])
 async def stream_page():
     return FileResponse("website/VideoPlayer.html")
+
+
+@app.api_route("/comment", methods=["GET", "HEAD"])
+async def comment_page():
+    return FileResponse("website/Comment.html")
 
 
 @app.get("/static/{file_path:path}")
@@ -169,6 +178,122 @@ async def get_telegram_info():
         "username": username,
         "bot_url": f"https://t.me/{username}" if username else "https://t.me",
     })
+
+
+_COMMENT_RATE_LOG: dict[str, list[float]] = {}
+_EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+
+
+def _resolve_comment_channel():
+    import config
+    ch = getattr(config, "COMMENT_CHANNEL", None)
+    if ch and str(ch) != "-1001234567890":
+        return ch
+    for post_ch in getattr(config, "POST_CHANNELS", []) or []:
+        if str(post_ch) != "-1001234567890":
+            return post_ch
+    return STORAGE_CHANNEL
+
+
+@app.post("/api/comment")
+async def submit_comment(request: Request):
+    # Rate limit per client IP (max 5 comments per 60 seconds)
+    client_ip = request.client.host if request.client else "unknown"
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        client_ip = forwarded.split(",")[0].strip()
+
+    now = time.time()
+    if len(_COMMENT_RATE_LOG) > 5000:
+        _COMMENT_RATE_LOG.clear()
+    recent = [ts for ts in _COMMENT_RATE_LOG.get(client_ip, []) if now - ts < 60.0]
+    if len(recent) >= 5:
+        return JSONResponse(
+            {"status": "error", "message": "Too many comments. Please wait 1 minute before trying again."},
+            status_code=429,
+        )
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"status": "error", "message": "Invalid JSON body."}, status_code=400)
+
+    name = str(payload.get("name", "")).strip()
+    email = str(payload.get("email", "")).strip().lower()
+    comment = str(payload.get("comment", "")).strip()
+    movie = str(payload.get("movie", "")).strip()[:120]
+
+    if len(name) < 2 or len(name) > 80:
+        return JSONResponse({"status": "error", "message": "Member name must be 2 to 80 characters."}, status_code=400)
+    if len(email) > 120 or not _EMAIL_RE.match(email):
+        return JSONResponse({"status": "error", "message": "Please enter a valid Gmail address."}, status_code=400)
+    if len(comment) < 2 or len(comment) > 1000:
+        return JSONResponse({"status": "error", "message": "Comment must be 2 to 1000 characters."}, status_code=400)
+
+    recent.append(now)
+    _COMMENT_RATE_LOG[client_ip] = recent
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    safe_name = html.escape(name)
+    safe_email = html.escape(email)
+    safe_comment = html.escape(comment)
+    lines = [
+        "💬 <b>New Member Comment</b>",
+        "",
+        f"👤 <b>Name:</b> {safe_name}",
+        f"📧 <b>Gmail:</b> {safe_email}",
+    ]
+    if movie:
+        lines.append(f"🎬 <b>Movie:</b> {html.escape(movie)}")
+    lines.extend([
+        f"🕒 <b>Time:</b> {now_str}",
+        "",
+        "📝 <b>Message:</b>",
+        safe_comment,
+    ])
+    msg_text = "\n".join(lines)
+
+    target_ch = _resolve_comment_channel()
+    try:
+        from pyrogram.enums import ParseMode
+        tg_client = None
+        try:
+            from utils.bot_mode import main_bot
+            if main_bot and getattr(main_bot, "is_connected", False):
+                tg_client = main_bot
+        except Exception:
+            pass
+        if tg_client is None:
+            from utils.clients import get_client
+            tg_client = get_client()
+
+        if tg_client is None:
+            return JSONResponse({"status": "error", "message": "Telegram bot is not connected yet."}, status_code=503)
+
+        try:
+            from pyrogram.types import LinkPreviewOptions
+            await tg_client.send_message(
+                chat_id=target_ch,
+                text=msg_text,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception:
+            await tg_client.send_message(
+                chat_id=target_ch,
+                text=msg_text,
+                parse_mode=ParseMode.HTML,
+            )
+        return JSONResponse({"status": "ok", "message": "Comment sent successfully!"})
+    except Exception as e:
+        err_name = type(e).__name__
+        logger.error(f"Failed to send member comment to {target_ch}: {err_name}: {e}")
+        if "FLOOD" in err_name.upper():
+            return JSONResponse({"status": "error", "message": "Channel is busy. Please try again shortly."}, status_code=429)
+        return JSONResponse(
+            {"status": "error", "message": f"Could not deliver comment to channel ({err_name})."},
+            status_code=502,
+        )
 
 
 # Api Routes

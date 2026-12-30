@@ -14,11 +14,13 @@ logger = Logger(__name__)
 
 # Resilient imports so bot never crashes on startup if files are added sequentially on GitHub
 try:
-    from utils.shortener import shorten_url, is_shortener_configured, get_shortener_host
+    from utils.shortener import shorten_url, shorten_url_with_status, is_shortener_configured, get_shortener_host
 except ImportError:
     logger.warning("utils.shortener not found. Using pass-through URL handler.")
     async def shorten_url(long_url: str) -> str:
         return long_url
+    async def shorten_url_with_status(long_url: str):
+        return long_url, False, "shortener module missing"
     def is_shortener_configured() -> bool:
         return False
     def get_shortener_host() -> str:
@@ -72,14 +74,18 @@ except ImportError:
     def extract_media_details(file_name: str, imdb_info=None):
         return {"resolution": "HD", "resolution_order": 9999, "source_quality": "HDRip", "audio": "Original"}
 
-    def format_movie_batch_caption(title, release_date, quality, audio, entries, how_to_download_url="", rating="", shorten_link_type="download", include_header=True, include_links=True):
-        lines = [f"#New_File_Added ✅", f"👷 **Name:** {title}"]
+    def format_movie_batch_caption(title, release_date, quality, audio, entries, how_to_download_url="", rating="", imdb_url="", comment_url="", shorten_link_type="download", include_header=True, include_links=True):
+        lines = [f"👷 **Name:** {title}"]
+        if imdb_url:
+            lines.append(f"🍿 **IMDb Info:** {imdb_url}")
         for item in entries:
             size_str = (item.get("size_str") or "").strip()
             sz = f" ({size_str})" if size_str else ""
             lines.append(f"**{item.get('quality_label', 'HD')}{sz} LINK**🎥 👇\n{item.get('short_download_url') or item.get('short_stream_url') or ''}")
-        if how_to_download_url:
+        if how_to_download_url and "yourchannel" not in how_to_download_url.lower():
             lines.append(f"\n❓ **How to Download** 👇\n{how_to_download_url}")
+        if comment_url and "your-app.koyeb.app" not in comment_url.lower():
+            lines.append(f"\n💬 **Comment / Request:**\n{comment_url}")
         return "\n".join(lines)
 
     def format_imdb_caption(info, dl_url, stream_url=None, folder_url=None, file_size="", file_name=""):
@@ -321,7 +327,16 @@ async def _post_to_channels(
     failed = []
     async with _POST_CHANNEL_LOCK:
         for ch in channels:
+            if str(ch) == "-1001234567890":
+                failed.append(f"{ch} (replace placeholder POST_CHANNEL with your real channel ID)")
+                continue
             try:
+                # Warm peer cache safely if needed
+                try:
+                    await main_bot.get_chat(ch)
+                except Exception:
+                    pass
+
                 sent = False
                 if poster:
                     try:
@@ -352,8 +367,9 @@ async def _post_to_channels(
                 posted += 1
                 await asyncio.sleep(1.5)
             except Exception as e:
-                logger.error(f"Auto-post failed for channel {ch}: {e}")
-                failed.append(str(ch))
+                err_name = type(e).__name__
+                logger.error(f"Auto-post failed for channel {ch}: {err_name}: {e}")
+                failed.append(f"{ch} ({err_name})")
 
     return posted, failed
 
@@ -700,12 +716,14 @@ async def shortener_handler(client: Client, message: Message):
             )
             return
         msg = await safe_reply_text(message, "⏳ Testing URL shortener...")
-        short = await shorten_url(test_url)
+        short, ok, reason = await shorten_url_with_status(test_url)
+        status_line = "✅ Success" if ok else f"❌ Failed ({reason})"
         await safe_edit_text(
             msg,
             f"🔗 **Shortener Test Result**\n\n"
+            f"• **Status:** {status_line}\n"
             f"• **Provider:** `{get_shortener_host() or 'Unknown'}`\n"
-            f"• **Shortened:** `{short}`"
+            f"• **Result URL:** `{short}`"
         )
         return
 
@@ -714,24 +732,41 @@ async def shortener_handler(client: Client, message: Message):
     how_to = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
     link_type = getattr(config, "SHORTEN_LINK_TYPE", "download")
     wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
+    base_url = get_base_url()
     post_channels = getattr(config, "POST_CHANNELS", []) or []
     post_ch_text = ", ".join(str(c) for c in post_channels) if post_channels else "Not set (set POST_CHANNEL)"
+    comment_ch = getattr(config, "COMMENT_CHANNEL", None)
+    comment_ch_text = str(comment_ch) if comment_ch else "Auto (POST_CHANNEL / STORAGE_CHANNEL)"
+    comment_url_text = f"{base_url}/comment" if base_url else "Set WEBSITE_URL"
     idx_batch = getattr(config, "INDEX_BATCH_SIZE", 200)
     idx_save = getattr(config, "INDEX_SAVE_INTERVAL", 1000)
+
+    warnings = []
+    if base_url and "your-app.koyeb.app" in base_url.lower():
+        warnings.append("⚠️ `WEBSITE_URL` is still placeholder `your-app.koyeb.app` — set your real Koyeb URL!")
+    if how_to and "yourchannel" in how_to.lower():
+        warnings.append("⚠️ `HOW_TO_DOWNLOAD_URL` is still placeholder `yourchannel` — replace or remove it!")
+    if any(str(c) == "-1001234567890" for c in post_channels):
+        warnings.append("⚠️ `POST_CHANNEL` is still placeholder `-1001234567890` — set your real channel ID!")
 
     text = (
         "🔗 **Shortener, Auto-Post & Bulk Index Settings**\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"• **Shortener Status:** {'✅ Enabled' if configured else '⚠️ Not configured'}\n"
+        f"• **Website URL:** `{base_url or 'Not set'}`\n"
+        f"• **Comment Box URL:** `{comment_url_text}`\n"
+        f"• **Comment Channel:** `{comment_ch_text}`\n"
+        f"• **Shortener Status:** {'✅ Configured' if configured else '⚠️ Not configured / placeholder'}\n"
         f"• **Provider Host:** `{host or 'Not set (set SHORTENER_URL)'}`\n"
-        f"• **API Key:** `{'Configured' if getattr(config, 'SHORTENER_API', '') else 'Not set (set SHORTENER_API)'}`\n"
+        f"• **API Key:** `{'Set' if getattr(config, 'SHORTENER_API', '') else 'Not set (set SHORTENER_API)'}`\n"
         f"• **Link Mode:** `{link_type}` (`download` = direct download after shortener)\n"
-        f"• **How to Download URL:** `{how_to or 'Not set (set HOW_TO_DOWNLOAD_URL)'}`\n"
+        f"• **How to Download URL:** `{how_to or 'Not set'}`\n"
         f"• **Multi-Quality Group Wait:** `{wait_sec}s` (`MOVIE_BATCH_WAIT`)\n"
         f"• **Auto-Post Channel(s):** `{post_ch_text}`\n"
-        f"• **Bulk Index Batch / Save:** `{idx_batch}` msgs / every `{idx_save}` files\n\n"
-        "💡 Send `/shortener https://example.com` to test your shortener!"
+        f"• **Bulk Index Batch / Save:** `{idx_batch}` msgs / every `{idx_save}` files\n"
     )
+    if warnings:
+        text += "\n" + "\n".join(warnings) + "\n"
+    text += "\n💡 Send `/shortener https://example.com` to test your shortener!"
     await safe_reply_text(message, text)
 
 
@@ -801,6 +836,7 @@ async def _flush_movie_batch(batch_key: tuple):
 
         # Concurrently shorten URLs for all items (bounded to avoid shortener rate limits)
         shortener_sem = asyncio.Semaphore(4)
+        shorten_errors = []
 
         async def _shorten_item(it: dict):
             if not base_url:
@@ -809,25 +845,34 @@ async def _flush_movie_batch(batch_key: tuple):
                 return
             async with shortener_sem:
                 if shorten_type == "both":
-                    s_url, d_url = await asyncio.gather(
-                        shorten_url(it["stream_url"]),
-                        shorten_url(it["download_url"]),
+                    (s_url, s_ok, s_err), (d_url, d_ok, d_err) = await asyncio.gather(
+                        shorten_url_with_status(it["stream_url"]),
+                        shorten_url_with_status(it["download_url"]),
                     )
                     it["short_stream_url"] = s_url
                     it["short_download_url"] = d_url
+                    if not d_ok and d_err not in shorten_errors:
+                        shorten_errors.append(d_err)
+                    if not s_ok and s_err not in shorten_errors:
+                        shorten_errors.append(s_err)
                 elif shorten_type == "stream":
-                    s_url = await shorten_url(it["stream_url"])
+                    s_url, s_ok, s_err = await shorten_url_with_status(it["stream_url"])
                     it["short_stream_url"] = s_url
                     it["short_download_url"] = it["download_url"]
+                    if not s_ok and s_err not in shorten_errors:
+                        shorten_errors.append(s_err)
                 else:
-                    d_url = await shorten_url(it["download_url"])
+                    d_url, d_ok, d_err = await shorten_url_with_status(it["download_url"])
                     it["short_download_url"] = d_url
                     it["short_stream_url"] = it["stream_url"]
+                    if not d_ok and d_err not in shorten_errors:
+                        shorten_errors.append(d_err)
 
         await asyncio.gather(*[_shorten_item(it) for it in items])
 
-        # Build movie display title, release date, quality & audio
+        # Build movie display title, release date, quality, audio & IMDb info URL
         clean_title, parsed_year = clean_movie_title(items[0]["file_name"])
+        imdb_url = ""
         if imdb_info:
             display_title = imdb_info.get("title") or clean_title
             year_val = imdb_info.get("year") or parsed_year or ""
@@ -836,6 +881,7 @@ async def _flush_movie_batch(batch_key: tuple):
             released = imdb_info.get("released")
             release_date = released if released and released != "N/A" else (year_val if year_val and year_val != "N/A" else "")
             rating = imdb_info.get("rating", "")
+            imdb_url = imdb_info.get("imdb_url") or ""
         else:
             display_title = f"{clean_title} ({parsed_year})" if parsed_year else (clean_title or items[0]["file_name"])
             release_date = parsed_year or ""
@@ -859,39 +905,16 @@ async def _flush_movie_batch(batch_key: tuple):
                 f"✅ **{len(items)} File(s) Uploaded Successfully!**",
                 f"🎬 **Movie:** `{display_title}`",
                 "",
-                "⚠️ Set `WEBSITE_URL` in your environment variables (e.g. `https://your-app.koyeb.app`) to generate shortened direct download links!",
+                "⚠️ Set `WEBSITE_URL` in your Koyeb environment variables (your real app URL, NOT `your-app.koyeb.app`) to generate shortened direct download links!",
             ]
             for it in items:
                 lines.append(f"• **{it['quality_label']} ({it['size_str']})** — `{it['file_path']}`")
             await safe_edit_text(status_msg, "\n".join(lines))
             return
 
-        # Build inline buttons with file size right next to each quality
-        keyboard_buttons = []
-        for it in items:
-            sz = it.get("size_str", "")
-            sz_tag = f" • {sz}" if sz else ""
-            if shorten_type == "both":
-                keyboard_buttons.append([
-                    InlineKeyboardButton(f"📥 {it['quality_label']}{sz_tag}", url=it["short_download_url"]),
-                    InlineKeyboardButton(f"🎬 {it['quality_label']} Watch", url=it["short_stream_url"]),
-                ])
-            elif shorten_type == "stream":
-                keyboard_buttons.append([
-                    InlineKeyboardButton(f"🎬 {it['quality_label']}{sz_tag}", url=it["short_stream_url"]),
-                ])
-            else:
-                keyboard_buttons.append([
-                    InlineKeyboardButton(f"📥 {it['quality_label']}{sz_tag}", url=it["short_download_url"]),
-                ])
-
-        if how_to_url and how_to_url.startswith(("http://", "https://")):
-            keyboard_buttons.append([InlineKeyboardButton("❓ How to Download", url=how_to_url)])
-
-        if imdb_info and imdb_info.get("imdb_url"):
-            keyboard_buttons.append([InlineKeyboardButton("🍿 IMDb Info", url=imdb_info["imdb_url"])])
-
-        reply_markup = InlineKeyboardMarkup(keyboard_buttons) if keyboard_buttons else None
+        # Clean post with NO inline buttons — IMDb Info & Comment URL are inside the caption text itself
+        reply_markup = None
+        comment_url = f"{base_url}/comment" if base_url else ""
 
         full_caption = format_movie_batch_caption(
             title=display_title,
@@ -901,6 +924,8 @@ async def _flush_movie_batch(batch_key: tuple):
             entries=items,
             how_to_download_url=how_to_url,
             rating=rating,
+            imdb_url=imdb_url,
+            comment_url=comment_url,
             shorten_link_type=shorten_type,
             include_header=True,
             include_links=True,
@@ -913,6 +938,8 @@ async def _flush_movie_batch(batch_key: tuple):
             entries=items,
             how_to_download_url=how_to_url,
             rating=rating,
+            imdb_url=imdb_url,
+            comment_url=comment_url,
             shorten_link_type=shorten_type,
             include_header=True,
             include_links=False,
@@ -925,6 +952,8 @@ async def _flush_movie_batch(batch_key: tuple):
             entries=items,
             how_to_download_url=how_to_url,
             rating=rating,
+            imdb_url=imdb_url,
+            comment_url=comment_url,
             shorten_link_type=shorten_type,
             include_header=False,
             include_links=True,
@@ -939,20 +968,19 @@ async def _flush_movie_batch(batch_key: tuple):
                         lambda: anchor_msg.reply_photo(
                             photo=poster,
                             caption=full_caption,
-                            reply_markup=reply_markup,
                         )
                     )
                 else:
                     await _run_with_floodwait(
                         lambda: anchor_msg.reply_photo(photo=poster, caption=header_caption[:1024])
                     )
-                    await safe_reply_text(anchor_msg, links_text, reply_markup=reply_markup)
+                    await safe_reply_text(anchor_msg, links_text)
                 sent_photo = True
             except Exception as e:
                 logger.warning(f"Could not reply with movie poster photo: {e}")
 
         if not sent_photo:
-            await safe_edit_text(status_msg, full_caption, reply_markup=reply_markup)
+            await safe_edit_text(status_msg, full_caption)
 
         # Auto-post to configured Telegram channel(s)
         posted_count, failed_channels = await _post_to_channels(
@@ -960,29 +988,38 @@ async def _flush_movie_batch(batch_key: tuple):
             full_caption=full_caption,
             header_caption=header_caption,
             links_text=links_text,
-            reply_markup=reply_markup,
+            reply_markup=None,
         )
 
-        if sent_photo:
-            if posted_count > 0 or failed_channels:
-                ch_note = f"✅ Auto-posted to **{posted_count}** channel(s)."
-                if failed_channels:
-                    ch_note += f"\n⚠️ Failed: `{', '.join(failed_channels)}` (check bot is Admin with Post permission)."
+        # Build concise admin-only diagnostics (never added to the channel post)
+        diag_notes = []
+        if "your-app.koyeb.app" in base_url.lower():
+            diag_notes.append("⚠️ `WEBSITE_URL` is still placeholder `your-app.koyeb.app` — set your real Koyeb URL.")
+        if shorten_errors:
+            diag_notes.append(f"⚠️ Shortener fallback used ({shorten_errors[0]}). Test with `/shortener https://example.com`.")
+        if not getattr(config, "POST_CHANNELS", None):
+            diag_notes.append("ℹ️ Auto-post skipped: `POST_CHANNEL` is not set in Koyeb env.")
+        elif posted_count > 0 or failed_channels:
+            ch_note = f"📢 Auto-posted to **{posted_count}** channel(s)."
+            if failed_channels:
+                ch_note += f"\n❌ Failed: `{'; '.join(failed_channels)}` (make bot Admin with Post Messages permission)."
+            diag_notes.append(ch_note)
+
+        if diag_notes:
+            diag_text = "\n".join(diag_notes)
+            if sent_photo:
                 try:
-                    await safe_edit_text(status_msg, ch_note)
+                    await safe_edit_text(status_msg, diag_text)
                 except Exception:
                     pass
             else:
                 try:
-                    await status_msg.delete()
+                    await safe_reply_text(anchor_msg, diag_text)
                 except Exception:
                     pass
-        elif posted_count > 0 or failed_channels:
-            ch_note = f"📢 Auto-posted to **{posted_count}** channel(s)."
-            if failed_channels:
-                ch_note += f" Failed: `{', '.join(failed_channels)}`"
+        elif sent_photo:
             try:
-                await safe_reply_text(anchor_msg, ch_note)
+                await status_msg.delete()
             except Exception:
                 pass
 
@@ -1400,31 +1437,26 @@ async def file_handler(client: Client, message: Message):
 
         if base_url:
             shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "download")
+            shorten_err = ""
             if shorten_type == "both" and is_streamable:
-                short_dl, short_stream = await asyncio.gather(
-                    shorten_url(download_url),
-                    shorten_url(stream_url),
+                (short_dl, d_ok, d_err), (short_stream, s_ok, s_err) = await asyncio.gather(
+                    shorten_url_with_status(download_url),
+                    shorten_url_with_status(stream_url),
                 )
+                shorten_err = "" if (d_ok and s_ok) else (d_err or s_err)
             elif shorten_type == "stream" and is_streamable:
-                short_stream = await shorten_url(stream_url)
+                short_stream, s_ok, s_err = await shorten_url_with_status(stream_url)
                 short_dl = download_url
+                shorten_err = "" if s_ok else s_err
             else:
-                short_dl = await shorten_url(download_url)
+                short_dl, d_ok, d_err = await shorten_url_with_status(download_url)
                 short_stream = stream_url if is_streamable else ""
+                shorten_err = "" if d_ok else d_err
 
             how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
-
-            keyboard_buttons = [
-                [InlineKeyboardButton(f"📥 Direct Download • {formatted_size}", url=short_dl)]
-            ]
-            if is_streamable:
-                keyboard_buttons.append([InlineKeyboardButton("🎬 Stream Online", url=short_stream)])
-            keyboard_buttons.append([InlineKeyboardButton("📂 Open In Web Drive", url=folder_url)])
-            if how_to_url and how_to_url.startswith(("http://", "https://")):
-                keyboard_buttons.append([InlineKeyboardButton("❓ How to Download", url=how_to_url)])
+            valid_howto = bool(how_to_url and "yourchannel" not in how_to_url.lower() and how_to_url.startswith(("http://", "https://")))
 
             reply_text = (
-                f"✅ **File Uploaded Successfully!**\n\n"
                 f"📄 **File Name:** `{file_name}`\n"
                 f"💾 **File Size:** `{formatted_size}`\n"
                 f"📁 **Folder:** `{current_folder_name}`\n\n"
@@ -1432,18 +1464,27 @@ async def file_handler(client: Client, message: Message):
             )
             if is_streamable:
                 reply_text += f"\n🎬 **Stream Link:**\n{short_stream}\n"
-            if how_to_url and how_to_url.startswith(("http://", "https://")):
-                reply_text += f"\n❓ **How to Download:** {how_to_url}"
+            if valid_howto:
+                reply_text += f"\n❓ **How to Download:**\n{how_to_url}\n"
+            if "your-app.koyeb.app" not in base_url.lower():
+                reply_text += f"\n💬 **Comment / Request:**\n{base_url}/comment"
 
-            markup = InlineKeyboardMarkup(keyboard_buttons)
-            await safe_edit_text(status_msg, reply_text, reply_markup=markup)
+            # No inline buttons — clean text links only
+            await safe_edit_text(status_msg, reply_text)
 
-            # Auto-post non-video file to configured POST_CHANNEL(s)
-            ch_markup = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"📥 Direct Download • {formatted_size}", url=short_dl)],
-                *([[InlineKeyboardButton("❓ How to Download", url=how_to_url)]] if how_to_url and how_to_url.startswith(("http://", "https://")) else []),
-            ])
-            await _post_to_channels(full_caption=reply_text, reply_markup=ch_markup)
+            # Auto-post non-video file to configured POST_CHANNEL(s) without buttons
+            posted_count, failed_channels = await _post_to_channels(full_caption=reply_text, reply_markup=None)
+            diag_notes = []
+            if "your-app.koyeb.app" in base_url.lower():
+                diag_notes.append("⚠️ `WEBSITE_URL` is still placeholder `your-app.koyeb.app` — set your real Koyeb URL.")
+            if shorten_err:
+                diag_notes.append(f"⚠️ Shortener fallback used ({shorten_err}).")
+            if failed_channels:
+                diag_notes.append(f"❌ Auto-post failed: `{'; '.join(failed_channels)}`")
+            elif posted_count > 0:
+                diag_notes.append(f"📢 Auto-posted to **{posted_count}** channel(s).")
+            if diag_notes:
+                await safe_reply_text(message, "\n".join(diag_notes))
         else:
             reply_text = (
                 f"✅ **File Uploaded Successfully!**\n\n"
