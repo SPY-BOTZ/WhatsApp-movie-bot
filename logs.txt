@@ -1,0 +1,2 @@
+utils.directoryHandler - INFO - Item at path '/U6RJXX' deleted successfully.
+utils.directoryHandler - INFO - Deleted ALL files from Drive (1 file(s) removed).

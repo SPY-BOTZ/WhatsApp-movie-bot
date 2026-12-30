@@ -392,16 +392,16 @@ def extract_media_details(file_name: str, imdb_info: Optional[Dict[str, Any]] = 
 
 
 def _to_bold_display(text: str) -> str:
-    """Converts ASCII letters/digits to wider Mathematical Sans-Serif Bold Unicode glyphs."""
+    """Converts ASCII letters/digits to double-width full-width uppercase glyphs so quality & size look much larger."""
     out = []
     for ch in str(text or ""):
         code = ord(ch)
-        if 48 <= code <= 57:  # 0-9 -> 𝟬-𝟵
-            out.append(chr(0x1D7EC + (code - 48)))
-        elif 65 <= code <= 90:  # A-Z -> 𝗔-𝗭
-            out.append(chr(0x1D5D4 + (code - 65)))
-        elif 97 <= code <= 122:  # a-z -> 𝗮-𝘇
-            out.append(chr(0x1D5EE + (code - 97)))
+        if 48 <= code <= 57:  # 0-9 -> ０-９
+            out.append(chr(0xFF10 + (code - 48)))
+        elif 65 <= code <= 90:  # A-Z -> Ａ-Ｚ
+            out.append(chr(0xFF21 + (code - 65)))
+        elif 97 <= code <= 122:  # a-z -> Ａ-Ｚ (uppercase full-width looks largest)
+            out.append(chr(0xFF21 + (code - 97)))
         else:
             out.append(ch)
     return "".join(out)
@@ -411,16 +411,16 @@ def _format_quality_size_display(label: str, size_str: str) -> str:
     big_label = _to_bold_display(label)
     if size_str:
         big_size = _to_bold_display(size_str)
-        return f"🔥 **{big_label}  ({big_size})** **LINK** 🎥 👇"
-    return f"🔥 **{big_label}** **LINK** 🎥 👇"
+        return f"🍿 **{big_label} ({big_size})** 🎥 👇"
+    return f"🍿 **{big_label}** 🎥 👇"
 
 
 def _format_quality_size_display_html(escaped_label: str, escaped_size: str) -> str:
     big_label = _to_bold_display(escaped_label)
     if escaped_size:
         big_size = _to_bold_display(escaped_size)
-        return f"🔥 <b>{big_label}  ({big_size})</b> <b>LINK</b> 🎥 👇"
-    return f"🔥 <b>{big_label}</b> <b>LINK</b> 🎥 👇"
+        return f"🍿 <b>{big_label} ({big_size})</b> 🎥 👇"
+    return f"🍿 <b>{big_label}</b> 🎥 👇"
 
 
 def format_movie_batch_caption(

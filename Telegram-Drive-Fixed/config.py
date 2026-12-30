@@ -145,3 +145,184 @@ try:
     AUTO_DELETE_SECONDS = max(0, min(86400, int(_clean_env("AUTO_DELETE_SECONDS", "600"))))
 except ValueError:
     AUTO_DELETE_SECONDS = 600
+
+# Live runtime setting support (configurable from Telegram bot via /settings, /set, /unset)
+SECRET_SETTING_KEYS = ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD")
+EDITABLE_SETTING_KEYS = (
+    "WEBSITE_URL",
+    "SHORTENER_URL",
+    "SHORTENER_API",
+    "SHORTEN_LINK_TYPE",
+    "IMDB_API_KEY",
+    "ENABLE_IMDB",
+    "HOW_TO_DOWNLOAD_URL",
+    "MOVIE_BATCH_WAIT",
+    "POST_CHANNEL",
+    "COMMENT_CHANNEL",
+    "EXTRA_STORE_CHANNELS",
+    "AUTO_DELETE_SECONDS",
+    "INITIAL_FILE_VIEWS",
+    "INDEX_BATCH_SIZE",
+    "INDEX_SAVE_INTERVAL",
+    "ADMIN_PASSWORD",
+    "STREAM_CONCURRENT_FETCHES",
+    "STREAM_PREFETCH_QUEUE",
+    "STREAM_MAX_CLIENT_FETCHES",
+)
+
+_ENV_DEFAULTS = {
+    "WEBSITE_URL": WEBSITE_URL,
+    "SHORTENER_URL": SHORTENER_URL,
+    "SHORTENER_API": SHORTENER_API,
+    "SHORTEN_LINK_TYPE": SHORTEN_LINK_TYPE,
+    "IMDB_API_KEY": IMDB_API_KEY,
+    "ENABLE_IMDB": "True" if ENABLE_IMDB else "False",
+    "HOW_TO_DOWNLOAD_URL": HOW_TO_DOWNLOAD_URL,
+    "MOVIE_BATCH_WAIT": str(MOVIE_BATCH_WAIT),
+    "POST_CHANNEL": _clean_env("POST_CHANNEL", ""),
+    "COMMENT_CHANNEL": _clean_env("COMMENT_CHANNEL", ""),
+    "EXTRA_STORE_CHANNELS": _clean_env("EXTRA_STORE_CHANNELS", _clean_env("STORAGE_CHANNELS", "")),
+    "AUTO_DELETE_SECONDS": str(AUTO_DELETE_SECONDS),
+    "INITIAL_FILE_VIEWS": str(INITIAL_FILE_VIEWS),
+    "INDEX_BATCH_SIZE": str(INDEX_BATCH_SIZE),
+    "INDEX_SAVE_INTERVAL": str(INDEX_SAVE_INTERVAL),
+    "ADMIN_PASSWORD": ADMIN_PASSWORD,
+    "STREAM_CONCURRENT_FETCHES": _clean_env("STREAM_CONCURRENT_FETCHES", "8"),
+    "STREAM_PREFETCH_QUEUE": _clean_env("STREAM_PREFETCH_QUEUE", "16"),
+    "STREAM_MAX_CLIENT_FETCHES": _clean_env("STREAM_MAX_CLIENT_FETCHES", "12"),
+}
+
+
+def apply_runtime_setting(key: str, raw_value: str) -> tuple[bool, str]:
+    """Validates and applies a runtime config override immediately. Returns (ok, normalized_or_error)."""
+    global WEBSITE_URL, SHORTENER_URL, SHORTENER_API, SHORTEN_LINK_TYPE
+    global IMDB_API_KEY, ENABLE_IMDB, HOW_TO_DOWNLOAD_URL, MOVIE_BATCH_WAIT
+    global POST_CHANNELS, COMMENT_CHANNEL, STORAGE_CHANNELS, AUTO_DELETE_SECONDS
+    global INITIAL_FILE_VIEWS, INDEX_BATCH_SIZE, INDEX_SAVE_INTERVAL, ADMIN_PASSWORD
+
+    k = str(key or "").upper().strip()
+    if k not in EDITABLE_SETTING_KEYS:
+        return False, f"Unknown setting `{k}`. Run /settings to view valid keys."
+
+    v = str(raw_value if raw_value is not None else "").strip().strip('"').strip("'")
+    if v.lower() in ("off", "none", "clear", "empty"):
+        v = ""
+
+    if k == "WEBSITE_URL":
+        if v and not v.startswith(("http://", "https://")):
+            v = f"https://{v}"
+        v = v.rstrip("/")
+        WEBSITE_URL = v
+        return True, v
+    if k == "SHORTENER_URL":
+        if v and not v.startswith(("http://", "https://")):
+            v = f"https://{v}"
+        SHORTENER_URL = v
+        return True, v
+    if k == "SHORTENER_API":
+        SHORTENER_API = v
+        return True, v
+    if k == "SHORTEN_LINK_TYPE":
+        lv = v.lower()
+        if lv not in ("stream", "download", "both"):
+            return False, "Value must be `stream`, `download`, or `both`."
+        SHORTEN_LINK_TYPE = lv
+        return True, lv
+    if k == "IMDB_API_KEY":
+        IMDB_API_KEY = v
+        return True, v
+    if k == "ENABLE_IMDB":
+        b = v.lower() in ("true", "1", "yes", "on")
+        ENABLE_IMDB = b
+        return True, "True" if b else "False"
+    if k == "HOW_TO_DOWNLOAD_URL":
+        if v and not v.startswith(("http://", "https://")):
+            return False, "URL must start with `http://` or `https://` (or use `off`)."
+        HOW_TO_DOWNLOAD_URL = v
+        return True, v
+    if k == "MOVIE_BATCH_WAIT":
+        try:
+            n = max(1, min(30, int(v)))
+        except ValueError:
+            return False, "Must be a number between 1 and 30."
+        MOVIE_BATCH_WAIT = n
+        return True, str(n)
+    if k == "POST_CHANNEL":
+        POST_CHANNELS = _parse_channel_list(v)
+        return True, v
+    if k == "COMMENT_CHANNEL":
+        cl = _parse_channel_list(v)
+        COMMENT_CHANNEL = cl[0] if cl else None
+        return True, v
+    if k == "EXTRA_STORE_CHANNELS":
+        extras = _parse_channel_list(v)
+        combined = [STORAGE_CHANNEL]
+        for ch in extras:
+            if str(ch).lower() not in [str(x).lower() for x in combined]:
+                combined.append(ch)
+        STORAGE_CHANNELS = combined
+        return True, v
+    if k == "AUTO_DELETE_SECONDS":
+        try:
+            n = max(0, min(86400, int(v)))
+        except ValueError:
+            return False, "Must be seconds between 0 and 86400 (600 = 10 min, 0 = off)."
+        AUTO_DELETE_SECONDS = n
+        return True, str(n)
+    if k == "INITIAL_FILE_VIEWS":
+        try:
+            n = max(0, min(10000, int(v)))
+        except ValueError:
+            return False, "Must be a number between 0 and 10000."
+        INITIAL_FILE_VIEWS = n
+        return True, str(n)
+    if k == "INDEX_BATCH_SIZE":
+        try:
+            n = max(50, min(200, int(v)))
+        except ValueError:
+            return False, "Must be a number between 50 and 200."
+        INDEX_BATCH_SIZE = n
+        return True, str(n)
+    if k == "INDEX_SAVE_INTERVAL":
+        try:
+            n = max(100, min(10000, int(v)))
+        except ValueError:
+            return False, "Must be a number between 100 and 10000."
+        INDEX_SAVE_INTERVAL = n
+        return True, str(n)
+    if k == "ADMIN_PASSWORD":
+        if not v:
+            return False, "ADMIN_PASSWORD cannot be empty."
+        ADMIN_PASSWORD = v
+        return True, v
+    if k in ("STREAM_CONCURRENT_FETCHES", "STREAM_PREFETCH_QUEUE", "STREAM_MAX_CLIENT_FETCHES"):
+        bounds = {
+            "STREAM_CONCURRENT_FETCHES": (2, 16),
+            "STREAM_PREFETCH_QUEUE": (4, 32),
+            "STREAM_MAX_CLIENT_FETCHES": (4, 24),
+        }
+        lo, hi = bounds[k]
+        try:
+            n = max(lo, min(hi, int(v)))
+        except ValueError:
+            return False, f"Must be a number between {lo} and {hi}."
+        try:
+            from utils.streamer import custom_dl
+            if k == "STREAM_CONCURRENT_FETCHES":
+                custom_dl.CONCURRENT_FETCHES = n
+            elif k == "STREAM_PREFETCH_QUEUE":
+                custom_dl.PREFETCH_QUEUE_SIZE = n
+            else:
+                custom_dl.MAX_CLIENT_FETCHES = n
+        except Exception:
+            pass
+        return True, str(n)
+    return False, "Unhandled setting."
+
+
+def reset_runtime_setting(key: str) -> tuple[bool, str]:
+    k = str(key or "").upper().strip()
+    if k not in _ENV_DEFAULTS:
+        return False, f"Unknown setting `{k}`."
+    return apply_runtime_setting(k, _ENV_DEFAULTS[k])
+

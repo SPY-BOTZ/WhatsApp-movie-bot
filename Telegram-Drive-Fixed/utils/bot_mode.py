@@ -110,7 +110,7 @@ except ImportError:
             size_str = html.escape(str(item.get("size_str") or "").strip())
             sz = f" ({size_str})" if size_str else ""
             u = html.escape(str(item.get("short_stream_url") or item.get("short_download_url") or ""), quote=True)
-            lines.append(f"<b>{html.escape(str(item.get('quality_label', 'HD')))}{sz} LINK</b> 🎥 👇\n{u}")
+            lines.append(f"🍿 <b>{html.escape(str(item.get('quality_label', 'HD')))}{sz}</b> 🎥 👇\n{u}")
         if how_to_download_url and "yourchannel" not in how_to_download_url.lower():
             lines.append(f"\n❓ <b>How to Download</b> 👇\n{html.escape(how_to_download_url, quote=True)}")
         if comment_url and "your-app.koyeb.app" not in comment_url.lower():
@@ -122,13 +122,21 @@ except ImportError:
 
 START_CMD = """🚀 **Welcome to TG Drive's Bot Mode**
 
-You can use this bot to upload/index files directly to your TG Drive website and instantly get **Bold Multi-Quality Movie Posts** with **Play + Download Page**, **File Size (MB/GB)**, **IMDb Poster**, and **Channel Auto-Post**!
+You can use this bot to upload/index files directly to your TG Drive website and instantly get **Multi-Quality Movie Posts** with **Play + Download Page**, **File Size (MB/GB)**, **IMDb Poster**, and **Channel Auto-Post**!
 
-🗄 **Drive & Stats Commands:**
+🗄 **Drive, Delete & Stats Commands:**
 • /set_folder - Set the folder where new files will be uploaded/indexed
 • /current_folder - View the current active upload folder
+• /find `<name>` - Search files and see their Delete ID
+• /delete `<id / path / name>` - Delete a single file from Drive
+• /deleteall - Delete ALL files from Drive (requires `CONFIRM`)
 • /stats (or /views) - View total members, files, views, downloads & analytics
 • /broadcast - Send/copy a message to ALL bot members (reply or `/broadcast <text>`)
+
+⚙️ **Live Settings (No Koyeb Redeploy Needed):**
+• /settings (or /config) - View all bot & Koyeb environment settings
+• /set `<KEY> <VALUE>` - Update any setting live (saved permanently)
+• /unset `<KEY>` - Reset a setting back to Koyeb env default
 
 📦 **Bulk Indexing (100,000+ Files • Zero Duplicates):**
 • /index `<start_id> <end_id>` - Index files from your primary Storage Channel
@@ -138,7 +146,7 @@ You can use this bot to upload/index files directly to your TG Drive website and
 • /index_stop - Safely stop & save current indexing job
 
 🔗 **Shortener, Auto-Post & Movie Features:**
-• Send 2, 3, or more qualities (480p, 720p, 1080p) together for **ONE combined poster post** with bold quality sizes & Play+Download links!
+• Posts keep ONLY **🍿 480p • 🍿 720p • 🍿 1080p** (one best file per quality!)
 • Auto-posts automatically to your configured `POST_CHANNEL`
 • /shortener - Check shortener, store channels, auto-post & bulk index settings
 • /imdb `<movie name>` - Search IMDb details manually anytime
@@ -1273,31 +1281,52 @@ async def _flush_movie_batch(batch_key: tuple):
             item["episode"] = details.get("episode", "")
             item["episode_order"] = details.get("episode_order", 0)
 
+        # For movie batches (no episode numbers), keep ONLY ONE best file each for 480p, 720p, 1080p
+        is_episode_batch = any(it.get("episode") for it in items)
+        if not is_episode_batch:
+            allowed_order = ("480p", "720p", "1080p")
+            best_by_res = {}
+            for it in items:
+                res = str(it.get("resolution") or "").lower().strip()
+                if res in allowed_order:
+                    prev = best_by_res.get(res)
+                    if prev is None or (it.get("file_size") or 0) > (prev.get("file_size") or 0):
+                        best_by_res[res] = it
+            if best_by_res:
+                items = [best_by_res[r] for r in allowed_order if r in best_by_res]
+            else:
+                # Fallback if none matched 480p/720p/1080p (e.g. single 2160p or untagged HD file)
+                items = [max(items, key=lambda x: x.get("file_size", 0))]
+
         # Sort episodes in order (E12, E13, E14) and movie qualities lowest -> highest (480p, 720p, 1080p)
         items.sort(key=lambda x: (x.get("episode_order", 0), x.get("resolution_order", 9999), x.get("file_size", 0)))
 
-        # Build crisp unique quality/episode labels (e.g. "720p", "E13", "E13 • 720p", "HD #1")
-        label_counts = {}
-        for item in items:
-            ep = item.get("episode") or ""
-            res = item["resolution"]
-            if ep and res != "HD":
-                base_lbl = f"{ep} • {res}"
-            elif ep:
-                base_lbl = ep
-            else:
-                base_lbl = res
-            item["_base_label"] = base_lbl
-            label_counts[base_lbl] = label_counts.get(base_lbl, 0) + 1
+        # Build clean labels (movies: "480p", "720p", "1080p" — NO #1/#2 duplicates)
+        if not is_episode_batch:
+            for item in items:
+                item["quality_label"] = item["resolution"] or "HD"
+        else:
+            label_counts = {}
+            for item in items:
+                ep = item.get("episode") or ""
+                res = item["resolution"]
+                if ep and res != "HD":
+                    base_lbl = f"{ep} • {res}"
+                elif ep:
+                    base_lbl = ep
+                else:
+                    base_lbl = res
+                item["_base_label"] = base_lbl
+                label_counts[base_lbl] = label_counts.get(base_lbl, 0) + 1
 
-        seen_counts = {}
-        for item in items:
-            bl = item["_base_label"]
-            if label_counts[bl] > 1:
-                seen_counts[bl] = seen_counts.get(bl, 0) + 1
-                item["quality_label"] = f"{bl} #{seen_counts[bl]}"
-            else:
-                item["quality_label"] = bl
+            seen_counts = {}
+            for item in items:
+                bl = item["_base_label"]
+                if label_counts[bl] > 1:
+                    seen_counts[bl] = seen_counts.get(bl, 0) + 1
+                    item["quality_label"] = f"{bl} #{seen_counts[bl]}"
+                else:
+                    item["quality_label"] = bl
 
         # Concurrently shorten URLs for all items (bounded to avoid shortener rate limits)
         shortener_sem = asyncio.Semaphore(4)
@@ -1497,9 +1526,9 @@ async def _flush_movie_batch(batch_key: tuple):
             parse_mode=ParseMode.HTML,
         )
 
-        # Persist posted fingerprints so these files are NEVER auto-posted twice (even after restart)
+        # Persist posted fingerprints (including skipped duplicate qualities from this batch) so nothing re-posts
         if sent_to_bot or posted_count > 0:
-            for it in items:
+            for it in raw_items:
                 drive.mark_file_posted(
                     msg_id=it.get("msg_id"),
                     chat_id=it.get("chat_id"),
@@ -2393,10 +2422,245 @@ async def store_channel_auto_handler(client: Client, message: Message):
             _ACTIVE_UPLOADS[owner_key] = rem
 
 
+@main_bot.on_message(filters.command(["find", "search"]) & filters.private)
+async def find_file_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await safe_reply_text(message, "🔍 Usage: `/find <movie or file name>`")
+        return
+    query = parts[1].strip()
+    drive = ensure_drive_data()
+    results = drive.search_file_folder(query)
+    files = [v for v in results.values() if getattr(v, "type", "") == "file"]
+    if not files:
+        await safe_reply_text(message, f"❌ No files found matching `{query}`.")
+        return
+    lines = [f"🔍 **Found {len(files)} file(s) matching `{query}`:**\n"]
+    for f_obj in files[:15]:
+        sz = format_bytes(getattr(f_obj, "size", 0) or 0)
+        lines.append(f"• `{f_obj.name}` ({sz})\n  Delete: `/delete {f_obj.id}`")
+    if len(files) > 15:
+        lines.append(f"\n*...and {len(files) - 15} more. Refine your search query.*")
+    await safe_reply_text(message, "\n".join(lines))
+
+
+@main_bot.on_message(filters.command(["delete", "del"]) & filters.private)
+async def delete_file_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    drive = ensure_drive_data()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await safe_reply_text(
+            message,
+            "🗑️ **Delete File Usage:**\n\n"
+            "• Delete 1 file by ID:\n  `/delete <file_id>`\n"
+            "• Search & delete by name:\n  `/delete <movie name>`\n"
+            "• Find IDs first:\n  `/find <movie name>`\n"
+            "• Delete ALL files:\n  `/deleteall`"
+        )
+        return
+
+    arg = parts[1].strip()
+    # 1. Exact path match
+    if arg.startswith("/"):
+        try:
+            f_obj = drive.get_file(arg)
+            fname = getattr(f_obj, "name", arg)
+            drive.delete_file_folder(arg)
+            await safe_reply_text(message, f"✅ **Deleted file:**\n`{fname}`")
+            return
+        except Exception:
+            pass
+
+    # 2. Exact Drive ID match
+    f_obj, f_path = drive.find_file_with_path_by_id(arg)
+    if f_obj and f_path:
+        drive.delete_file_folder(f_path)
+        await safe_reply_text(message, f"✅ **Deleted file:**\n`{f_obj.name}`\nID: `{arg}`")
+        return
+
+    # 3. Search by name
+    results = drive.search_file_folder(arg)
+    matches = [v for v in results.values() if getattr(v, "type", "") == "file"]
+    if not matches:
+        await safe_reply_text(message, f"❌ No file found matching `{arg}`.")
+        return
+    if len(matches) == 1:
+        only = matches[0]
+        _, only_path = drive.find_file_with_path_by_id(only.id)
+        if only_path:
+            drive.delete_file_folder(only_path)
+            await safe_reply_text(message, f"✅ **Deleted file:**\n`{only.name}`\nID: `{only.id}`")
+            return
+
+    lines = [f"⚠️ Found **{len(matches)}** matching files. Reply with exact ID to delete:\n"]
+    for m in matches[:12]:
+        sz = format_bytes(getattr(m, "size", 0) or 0)
+        lines.append(f"• `{m.name}` ({sz})\n  `/delete {m.id}`")
+    await safe_reply_text(message, "\n".join(lines))
+
+
+@main_bot.on_message(filters.command(["deleteall", "clearall"]) & filters.private)
+async def delete_all_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    drive = ensure_drive_data()
+    total = drive.get_file_count()
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or parts[1].strip().upper() != "CONFIRM":
+        await safe_reply_text(
+            message,
+            f"⚠️ **Warning: Delete ALL Files?**\n\n"
+            f"This will delete **{total:,}** file(s) & all folders from TG Drive (your bot members & settings stay safe).\n\n"
+            f"To confirm, send:\n`/deleteall CONFIRM`"
+        )
+        return
+    removed = drive.delete_all_files()
+    await safe_reply_text(
+        message,
+        f"✅ **Deleted ALL files from TG Drive!**\n\n"
+        f"• Removed: **{removed:,}** file(s)\n"
+        f"• Bot members & settings: **Kept safe**\n"
+        f"• You can now re-add or `/index` fresh anytime."
+    )
+
+
+def _format_setting_value(key: str, overrides: dict) -> str:
+    secrets = getattr(config, "SECRET_SETTING_KEYS", ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD"))
+    if key in secrets:
+        val = getattr(config, key, "")
+        shown = "***set***" if val else "(empty)"
+    elif key == "POST_CHANNEL":
+        chs = getattr(config, "POST_CHANNELS", []) or []
+        shown = ", ".join(str(c) for c in chs) if chs else "(not set)"
+    elif key == "EXTRA_STORE_CHANNELS":
+        all_chs = _get_store_channels()
+        primary = str(getattr(config, "STORAGE_CHANNEL", ""))
+        extras = [str(c) for c in all_chs if str(c) != primary]
+        shown = ", ".join(extras) if extras else "(none)"
+    elif key == "STREAM_CONCURRENT_FETCHES":
+        from utils.streamer import custom_dl
+        shown = str(getattr(custom_dl, "CONCURRENT_FETCHES", 8))
+    elif key == "STREAM_PREFETCH_QUEUE":
+        from utils.streamer import custom_dl
+        shown = str(getattr(custom_dl, "PREFETCH_QUEUE_SIZE", 16))
+    elif key == "STREAM_MAX_CLIENT_FETCHES":
+        from utils.streamer import custom_dl
+        shown = str(getattr(custom_dl, "MAX_CLIENT_FETCHES", 12))
+    else:
+        val = getattr(config, key, "")
+        shown = str(val) if val not in (None, "") else "(not set)"
+    src = "bot" if key in overrides else "env"
+    return f"• `{key}` = `{shown}` ({src})"
+
+
+@main_bot.on_message(filters.command(["settings", "config"]) & filters.private)
+async def settings_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    drive = ensure_drive_data()
+    overrides = drive.get_runtime_settings()
+    keys = getattr(config, "EDITABLE_SETTING_KEYS", ())
+    lines = ["⚙️ **All Bot & Koyeb Settings**\n"]
+    for k in keys:
+        lines.append(_format_setting_value(k, overrides))
+    lines.append(
+        "\n**How to update from bot (no redeploy needed):**\n"
+        "`/set SHORTEN_LINK_TYPE stream`\n"
+        "`/set POST_CHANNEL -1001234567890`\n"
+        "`/set AUTO_DELETE_SECONDS 600`\n"
+        "`/set HOW_TO_DOWNLOAD_URL off`\n"
+        "Reset to Koyeb env: `/unset <KEY>`"
+    )
+    await safe_reply_text(message, "\n".join(lines))
+
+
+@main_bot.on_message(filters.command("set") & filters.private)
+async def set_setting_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3:
+        await safe_reply_text(
+            message,
+            "⚙️ Usage: `/set <KEY> <VALUE>`\n"
+            "Example: `/set POST_CHANNEL -1001234567890`\n"
+            "Use `off` to clear optional URLs/channels. See all keys: `/settings`"
+        )
+        return
+    key = parts[1].strip().upper()
+    raw_val = parts[2].strip()
+    ok, result = config.apply_runtime_setting(key, raw_val)
+    if not ok:
+        await safe_reply_text(message, f"❌ {result}")
+        return
+    drive = ensure_drive_data()
+    drive.set_runtime_setting(key, result)
+
+    secrets = getattr(config, "SECRET_SETTING_KEYS", ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD"))
+    if key in secrets:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        display_val = "***saved (hidden for security)***"
+    else:
+        display_val = f"`{result}`" if result else "`(cleared)`"
+    await safe_reply_text(
+        message,
+        f"✅ **Setting updated & saved permanently!**\n\n• `{key}` = {display_val}\n• Takes effect immediately (no Koyeb redeploy needed)."
+    )
+
+
+@main_bot.on_message(filters.command(["unset", "reset"]) & filters.private)
+async def unset_setting_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await safe_reply_text(message, "⚙️ Usage: `/unset <KEY>` (reverts back to Koyeb env value)")
+        return
+    key = parts[1].strip().upper()
+    ok, result = config.reset_runtime_setting(key)
+    if not ok:
+        await safe_reply_text(message, f"❌ {result}")
+        return
+    drive = ensure_drive_data()
+    drive.unset_runtime_setting(key)
+    secrets = getattr(config, "SECRET_SETTING_KEYS", ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD"))
+    shown = "***reset to env***" if key in secrets else (f"`{result}`" if result else "`(not set)`")
+    await safe_reply_text(message, f"↩️ **`{key}` reset to Koyeb env default:** {shown}")
+
+
 async def start_bot_mode(d, b):
     global DRIVE_DATA, BOT_MODE
     DRIVE_DATA = d
     BOT_MODE = b
+    # Restore any runtime setting overrides configured from bot commands
+    try:
+        saved_settings = d.get_runtime_settings() if hasattr(d, "get_runtime_settings") else {}
+        if saved_settings and hasattr(config, "apply_runtime_setting"):
+            for sk, sv in saved_settings.items():
+                ok, _ = config.apply_runtime_setting(sk, sv)
+                if ok:
+                    logger.info(f"Restored runtime setting from drive.data: {sk}")
+    except Exception as rs_err:
+        logger.warning(f"Failed restoring runtime settings: {rs_err}")
     logger.info("Starting Main Bot (Bot Mode)")
     if not getattr(main_bot, "is_connected", False):
         await main_bot.start()

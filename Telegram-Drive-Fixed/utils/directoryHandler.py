@@ -123,6 +123,7 @@ class NewDriveData:
         self.posted_msg_keys = set()
         self.posted_unique_ids = set()
         self.posted_file_sigs = set()
+        self.runtime_settings = {}
         self.isUpdated = False
         self._used_ids_set = set(used_ids) if used_ids else set()
         self._indexed_msg_ids = set()
@@ -152,6 +153,8 @@ class NewDriveData:
                 setattr(self, attr, set())
             elif not isinstance(val, set):
                 setattr(self, attr, set(val))
+        if not hasattr(self, "runtime_settings") or not isinstance(getattr(self, "runtime_settings", None), dict):
+            self.runtime_settings = {}
         self._used_ids_set = set(self.used_ids) if getattr(self, "used_ids", None) else set()
         self._indexed_msg_ids = set()
         self._indexed_unique_ids = {}
@@ -198,6 +201,36 @@ class NewDriveData:
 
     def get_bot_users(self) -> list:
         return sorted(self._ensure_bot_users())
+
+    def get_runtime_settings(self) -> dict:
+        rs = getattr(self, "runtime_settings", None)
+        if not isinstance(rs, dict):
+            rs = {}
+            self.runtime_settings = rs
+        return dict(rs)
+
+    def set_runtime_setting(self, key: str, value: str) -> None:
+        rs = getattr(self, "runtime_settings", None)
+        if not isinstance(rs, dict):
+            rs = {}
+            self.runtime_settings = rs
+        rs[str(key).upper().strip()] = str(value)
+        self.isUpdated = True
+        self._dirty_on_disk = True
+        self.save()
+
+    def unset_runtime_setting(self, key: str) -> bool:
+        rs = getattr(self, "runtime_settings", None)
+        if not isinstance(rs, dict):
+            return False
+        k = str(key).upper().strip()
+        if k in rs:
+            rs.pop(k, None)
+            self.isUpdated = True
+            self._dirty_on_disk = True
+            self.save()
+            return True
+        return False
 
     def _ensure_id_set(self) -> set:
         s = getattr(self, "_used_ids_set", None)
@@ -300,22 +333,28 @@ class NewDriveData:
 
     def find_file_by_id(self, target_id: str):
         """Finds and returns a File object anywhere in Drive by its short Drive ID."""
+        item, _ = self.find_file_with_path_by_id(target_id)
+        return item
+
+    def find_file_with_path_by_id(self, target_id: str):
+        """Finds and returns (File, full_drive_path) anywhere in Drive by its short Drive ID."""
         if not target_id:
-            return None
+            return None, None
         tid = str(target_id).strip()
         root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None
         if root_dir is None:
-            return None
+            return None, None
         stack = [root_dir]
         while stack:
             folder = stack.pop()
             for item_id, item in getattr(folder, "contents", {}).items():
                 item_type = getattr(item, "type", "")
                 if item_type == "file" and str(item_id) == tid:
-                    return item
+                    item_path = "/" + "/".join(p for p in ((getattr(item, "path", "") or "").strip("/"), str(item_id)) if p)
+                    return item, item_path
                 elif item_type == "folder":
                     stack.append(item)
-        return None
+        return None, None
 
     def _ensure_posted_sets(self):
         for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
@@ -623,17 +662,43 @@ class NewDriveData:
         if removed is not None:
             if getattr(removed, "type", "") == "file":
                 self._ensure_indexes()
-                self._indexed_msg_ids.discard(_make_chat_msg_key(getattr(removed, "chat_id", None), getattr(removed, "file_id", 0)))
+                self._ensure_posted_sets()
+                mkey = _make_chat_msg_key(getattr(removed, "chat_id", None), getattr(removed, "file_id", 0))
+                self._indexed_msg_ids.discard(mkey)
+                self.posted_msg_keys.discard(mkey)
                 uid = getattr(removed, "unique_id", None)
                 if uid:
                     self._indexed_unique_ids.pop(str(uid), None)
+                    self.posted_unique_ids.discard(str(uid))
                 sig = _make_file_sig(getattr(removed, "name", ""), getattr(removed, "size", 0))
                 if sig:
                     self._indexed_file_sigs.pop(sig, None)
+                    self.posted_file_sigs.discard(sig)
             elif getattr(removed, "type", "") == "folder":
                 self.rebuild_indexes()
         self.save()
         logger.info(f"Item at path '{path}' deleted successfully.")
+
+    def delete_all_files(self) -> int:
+        """Deletes ALL files and folders from Drive (keeps bot_users & runtime_settings) and saves atomically."""
+        removed_count = self.get_file_count()
+        root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None
+        if root_dir is not None:
+            root_dir.contents = {}
+        self.used_ids = []
+        self._used_ids_set = set()
+        self._indexed_msg_ids = set()
+        self._indexed_unique_ids = {}
+        self._indexed_file_sigs = {}
+        self._ensure_posted_sets()
+        self.posted_msg_keys.clear()
+        self.posted_unique_ids.clear()
+        self.posted_file_sigs.clear()
+        self.isUpdated = True
+        self._dirty_on_disk = True
+        self.save()
+        logger.info(f"Deleted ALL files from Drive ({removed_count} file(s) removed).")
+        return removed_count
 
     def search_file_folder(self, query: str):
         logger.info(f"Searching for items matching query '{query}'.")
