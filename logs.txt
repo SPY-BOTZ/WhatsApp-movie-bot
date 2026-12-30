@@ -1,0 +1,3 @@
+utils.directoryHandler - WARNING - Folder path '/deleted_folder_id' not found; falling back to '/'.
+utils.directoryHandler - INFO - Drive data saved successfully.
+utils.directoryHandler - INFO - Item at path '/EXJA9B' deleted successfully.

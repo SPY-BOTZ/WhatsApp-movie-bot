@@ -1,0 +1,1476 @@
+import asyncio
+import time
+from pathlib import Path
+from urllib.parse import quote
+from pyrogram import Client, filters
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.errors import FloodWait
+import config
+from utils.logger import Logger
+from utils.directoryHandler import ensure_drive_data
+from utils.streamer.file_properties import get_name, get_media_from_message
+
+logger = Logger(__name__)
+
+# Resilient imports so bot never crashes on startup if files are added sequentially on GitHub
+try:
+    from utils.shortener import shorten_url, is_shortener_configured, get_shortener_host
+except ImportError:
+    logger.warning("utils.shortener not found. Using pass-through URL handler.")
+    async def shorten_url(long_url: str) -> str:
+        return long_url
+    def is_shortener_configured() -> bool:
+        return False
+    def get_shortener_host() -> str:
+        return ""
+
+try:
+    from utils.admin_manager import admin_manager
+except ImportError:
+    logger.warning("utils.admin_manager not found. Using in-memory fallback admin manager.")
+    class _FallbackAdminManager:
+        def is_admin(self, user_id: int) -> bool:
+            if not getattr(config, "TELEGRAM_ADMIN_IDS", None):
+                return True
+            return user_id in config.TELEGRAM_ADMIN_IDS
+        def add_admin(self, user_id: int, added_by: int = 0):
+            if not hasattr(config, "TELEGRAM_ADMIN_IDS"):
+                config.TELEGRAM_ADMIN_IDS = []
+            if user_id not in config.TELEGRAM_ADMIN_IDS:
+                config.TELEGRAM_ADMIN_IDS.append(user_id)
+            return True, "Added as admin (in-memory mode)"
+        def remove_admin(self, user_id: int, removed_by: int = 0):
+            if user_id in getattr(config, "TELEGRAM_ADMIN_IDS", []):
+                config.TELEGRAM_ADMIN_IDS.remove(user_id)
+                return True, "Removed from admins (in-memory mode)"
+            return False, "User is not an admin"
+        def get_all_admins(self):
+            return list(getattr(config, "TELEGRAM_ADMIN_IDS", []))
+    admin_manager = _FallbackAdminManager()
+
+try:
+    from utils.imdb_helper import (
+        get_imdb_info,
+        format_imdb_caption,
+        clean_movie_title,
+        extract_media_details,
+        format_movie_batch_caption,
+    )
+except ImportError:
+    logger.warning("utils.imdb_helper not found. Using fallback metadata handler.")
+    def clean_movie_title(raw_name: str):
+        name = raw_name
+        for ext in ('.mp4', '.mkv', '.webm', '.mov', '.avi'):
+            if name.lower().endswith(ext):
+                name = name[:-len(ext)]
+        name = name.replace('.', ' ').replace('_', ' ').replace('-', ' ').strip()
+        return name, ""
+
+    async def get_imdb_info(query: str, year: str = ""):
+        return None
+
+    def extract_media_details(file_name: str, imdb_info=None):
+        return {"resolution": "HD", "resolution_order": 9999, "source_quality": "HDRip", "audio": "Original"}
+
+    def format_movie_batch_caption(title, release_date, quality, audio, entries, how_to_download_url="", rating="", shorten_link_type="download", include_header=True, include_links=True):
+        lines = [f"#New_File_Added ✅", f"👷 **Name:** {title}"]
+        for item in entries:
+            size_str = (item.get("size_str") or "").strip()
+            sz = f" ({size_str})" if size_str else ""
+            lines.append(f"**{item.get('quality_label', 'HD')}{sz} LINK**🎥 👇\n{item.get('short_download_url') or item.get('short_stream_url') or ''}")
+        if how_to_download_url:
+            lines.append(f"\n❓ **How to Download** 👇\n{how_to_download_url}")
+        return "\n".join(lines)
+
+    def format_imdb_caption(info, dl_url, stream_url=None, folder_url=None, file_size="", file_name=""):
+        return f"📄 `{file_name}`\n💾 Size: `{file_size}`\n⚡ Download: {dl_url}"
+
+START_CMD = """🚀 **Welcome to TG Drive's Bot Mode**
+
+You can use this bot to upload/index files directly to your TG Drive website and instantly get **Shortened Multi-Quality Movie Posts** with **Direct Download**, **File Size (MB/GB)**, **IMDb Poster**, and **Channel Auto-Post**!
+
+🗄 **Drive & Folder Commands:**
+• /set_folder - Set the folder where new files will be uploaded/indexed
+• /current_folder - View the current active upload folder
+• /stats (or /views) - View total member views, stream counts & analytics
+
+📦 **Bulk Indexing (100,000+ Files Error-Free):**
+• /index `<start_id> <end_id>` - Index files already in your Storage Channel
+• /index `<@channel or -100id> <start_id> <end_id>` - Copy & index from another channel
+• /index_status - Check live bulk indexing progress
+• /index_stop - Safely stop & save current indexing job
+
+🔗 **Shortener, Auto-Post & Movie Features:**
+• Send 2, 3, or more qualities (480p, 720p, 1080p) together for **ONE combined poster post** with sizes & direct download links!
+• Auto-posts automatically to your configured `POST_CHANNEL`
+• /shortener - Check shortener, auto-post & bulk index settings (or `/shortener <url>` to test)
+• /imdb `<movie name>` - Search IMDb details manually anytime
+
+👥 **Admin Management Commands:**
+• /addadmin `<user_id>` - Add a new admin (or reply to a user with /addadmin)
+• /deladmin `<user_id>` - Remove an admin (or reply to a user with /deladmin)
+• /admins - List all current bot admins & primary owners
+"""
+
+SET_FOLDER_PATH_CACHE = {}  # Cache to store folder paths for callback selection
+PENDING_MOVIE_BATCHES = {}  # (user_id, batch_key) -> {"items": [...], "task": Task, ...}
+_BATCH_LOCK = asyncio.Lock()
+_POST_CHANNEL_LOCK = asyncio.Lock()
+_COPY_SEMAPHORE = asyncio.Semaphore(4)
+_DEBOUNCE_SAVE_TASK = None
+_INDEX_STATE = {
+    "running": False,
+    "stop_requested": False,
+    "source_chat": None,
+    "start_id": 0,
+    "end_id": 0,
+    "total": 0,
+    "processed": 0,
+    "indexed": 0,
+    "skipped_dup": 0,
+    "skipped_empty": 0,
+    "failed": 0,
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "same_channel": True,
+    "status": "idle",
+}
+DRIVE_DATA = None
+BOT_MODE = None
+
+session_cache_path = Path("./cache")
+session_cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+main_bot = Client(
+    name="main_bot",
+    api_id=config.API_ID,
+    api_hash=config.API_HASH,
+    bot_token=config.MAIN_BOT_TOKEN,
+    sleep_threshold=config.SLEEP_THRESHOLD,
+    workdir=session_cache_path,
+)
+
+def format_bytes(size: int) -> str:
+    if not size or size <= 0:
+        return "0 B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    unit_index = 0
+    size_float = float(size)
+    while size_float >= 1024.0 and unit_index < len(units) - 1:
+        size_float /= 1024.0
+        unit_index += 1
+    return f"{size_float:.2f} {units[unit_index]}"
+
+def get_base_url() -> str:
+    if config.WEBSITE_URL:
+        url = config.WEBSITE_URL.strip().rstrip("/")
+        if not (url.startswith("http://") or url.startswith("https://")):
+            url = f"https://{url}"
+        return url
+    return ""
+
+def is_admin(user_id: int) -> bool:
+    return admin_manager.is_admin(user_id)
+
+async def safe_reply_text(message: Message, text: str, reply_markup=None) -> Message:
+    """Safely replies without crashing on Pyrogram link preview parameter differences"""
+    try:
+        from pyrogram.types import LinkPreviewOptions
+        return await message.reply_text(
+            text,
+            reply_markup=reply_markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception:
+        try:
+            return await message.reply_text(
+                text,
+                reply_markup=reply_markup,
+            )
+        except Exception as e:
+            logger.error(f"Failed to safe_reply_text: {e}")
+            raise
+
+async def safe_edit_text(message: Message, text: str, reply_markup=None) -> Message:
+    """Safely edits message text without crashing on disable_web_page_preview or link_preview_options"""
+    try:
+        from pyrogram.types import LinkPreviewOptions
+        return await message.edit_text(
+            text,
+            reply_markup=reply_markup,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception:
+        try:
+            return await message.edit_text(
+                text,
+                reply_markup=reply_markup,
+            )
+        except Exception as e:
+            logger.error(f"Failed to safe_edit_text: {e}")
+            raise
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds == float("inf"):
+        return "calculating..."
+    secs = int(seconds)
+    if secs < 60:
+        return f"{secs}s"
+    mins, secs = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m"
+
+
+def _parse_chat_target(raw: str):
+    val = (raw or "").strip()
+    if val.lstrip("-").isdigit():
+        return int(val)
+    return val if val.startswith("@") else f"@{val}"
+
+
+async def _run_with_floodwait(coro_factory, max_retries: int = 5):
+    """Executes an async Telegram API call with automatic FloodWait sleep & retry."""
+    for attempt in range(max_retries):
+        try:
+            return await coro_factory()
+        except FloodWait as fw:
+            wait_s = int(getattr(fw, "value", 5) or 5) + 1
+            logger.warning(f"Telegram FloodWait ({wait_s}s) on attempt {attempt + 1}/{max_retries}")
+            if attempt == max_retries - 1:
+                raise
+            await asyncio.sleep(wait_s)
+        except Exception as e:
+            msg = str(e)
+            if "FLOOD_WAIT" in msg.upper() and attempt < max_retries - 1:
+                wait_s = int(getattr(e, "value", 10) or 10) + 1
+                logger.warning(f"FloodWait fallback ({wait_s}s): {e}")
+                await asyncio.sleep(wait_s)
+                continue
+            raise
+
+
+async def _copy_with_retry(message: Message, dest_chat_id: int, max_retries: int = 5):
+    """Copies a message to STORAGE_CHANNEL safely under bounded concurrency + FloodWait retry."""
+    async with _COPY_SEMAPHORE:
+        return await _run_with_floodwait(
+            lambda: message.copy(dest_chat_id),
+            max_retries=max_retries,
+        )
+
+
+def _schedule_debounced_save(delay: float = 3.0):
+    """Coalesces bursts of file uploads into a single atomic background disk save."""
+    global _DEBOUNCE_SAVE_TASK
+    if _DEBOUNCE_SAVE_TASK and not _DEBOUNCE_SAVE_TASK.done():
+        return
+
+    async def _do_save():
+        try:
+            await asyncio.sleep(delay)
+            drive = ensure_drive_data()
+            await drive.save_async(quiet=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Debounced save failed: {e}")
+
+    _DEBOUNCE_SAVE_TASK = asyncio.create_task(_do_save())
+
+
+async def _send_text_to_chat(chat_id, text: str, reply_markup=None):
+    try:
+        from pyrogram.types import LinkPreviewOptions
+        return await _run_with_floodwait(
+            lambda: main_bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        )
+    except Exception:
+        return await _run_with_floodwait(
+            lambda: main_bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+        )
+
+
+async def _post_to_channels(
+    poster: str = None,
+    full_caption: str = "",
+    header_caption: str = "",
+    links_text: str = "",
+    reply_markup=None,
+) -> tuple[int, list]:
+    """
+    Auto-posts movie/file updates to all configured POST_CHANNELS.
+    Serialized via lock with polite pacing and FloodWait retry so bulk uploads never fail.
+    Returns (posted_count, failed_channels).
+    """
+    channels = list(getattr(config, "POST_CHANNELS", []) or [])
+    if not channels:
+        return 0, []
+
+    posted = 0
+    failed = []
+    async with _POST_CHANNEL_LOCK:
+        for ch in channels:
+            try:
+                sent = False
+                if poster:
+                    try:
+                        if len(full_caption) <= 1024:
+                            await _run_with_floodwait(
+                                lambda c=ch: main_bot.send_photo(
+                                    chat_id=c,
+                                    photo=poster,
+                                    caption=full_caption,
+                                    reply_markup=reply_markup,
+                                )
+                            )
+                        else:
+                            await _run_with_floodwait(
+                                lambda c=ch: main_bot.send_photo(
+                                    chat_id=c,
+                                    photo=poster,
+                                    caption=(header_caption or full_caption)[:1024],
+                                )
+                            )
+                            await _send_text_to_chat(ch, links_text or full_caption, reply_markup=reply_markup)
+                        sent = True
+                    except Exception as photo_err:
+                        logger.warning(f"Auto-post photo failed for {ch}, falling back to text: {photo_err}")
+
+                if not sent:
+                    await _send_text_to_chat(ch, full_caption, reply_markup=reply_markup)
+                posted += 1
+                await asyncio.sleep(1.5)
+            except Exception as e:
+                logger.error(f"Auto-post failed for channel {ch}: {e}")
+                failed.append(str(ch))
+
+    return posted, failed
+
+@main_bot.on_message(filters.command(["start", "help"]) & filters.private)
+async def start_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+
+    if not is_admin(user_id):
+        unauth_text = (
+            f"👋 **Hello {message.from_user.first_name if message.from_user else 'User'}!**\n\n"
+            f"Your Telegram User ID is: `{user_id}`\n\n"
+            "⚠️ **Access Restricted:**\n"
+            f"To enable file uploads and manage this bot, please add your ID `{user_id}` to the `TELEGRAM_ADMIN_IDS` environment variable in Koyeb/hosting settings."
+        )
+        await safe_reply_text(message, unauth_text)
+        return
+
+    base_url = get_base_url()
+    buttons = []
+    if base_url:
+        buttons.append([InlineKeyboardButton("🌐 Open Web Drive", url=f"{base_url}/")])
+    buttons.append([InlineKeyboardButton("📊 View Analytics", callback_data="btn_stats")])
+
+    reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+    await safe_reply_text(message, START_CMD, reply_markup=reply_markup)
+
+@main_bot.on_message(filters.command("set_folder") & filters.private)
+async def set_folder_handler(client: Client, message: Message):
+    global SET_FOLDER_PATH_CACHE, DRIVE_DATA
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+
+    while True:
+        try:
+            folder_name = await message.ask(
+                "📁 Send the name of the folder where you want to upload files:\n\nSend /cancel to cancel.",
+                timeout=60,
+                filters=filters.text,
+            )
+        except asyncio.TimeoutError:
+            await safe_reply_text(message, "⏱ Request timed out. Use /set_folder to try again.")
+            return
+
+        if folder_name.text.lower() == "/cancel":
+            await safe_reply_text(message, "❌ Action cancelled.")
+            return
+
+        folder_name_clean = folder_name.text.strip()
+        drive = ensure_drive_data()
+        search_result = drive.search_file_folder(folder_name_clean)
+        
+        # Filter folders from search result
+        folders = {item.id: item for item in search_result.values() if getattr(item, "type", "") == "folder"}
+
+        if len(folders) == 0:
+            await safe_reply_text(
+                message,
+                f"⚠️ No folder found with name: **{folder_name_clean}**\nPlease try another name or send /cancel."
+            )
+        else:
+            break
+
+    buttons = []
+    folder_cache = {}
+    folder_cache_id = len(SET_FOLDER_PATH_CACHE) + 1
+    for folder in folders.values():
+        path = folder.path.strip("/")
+        folder_path = "/" + ("/" + path + "/" + folder.id).strip("/")
+        folder_cache[folder.id] = (folder_path, folder.name)
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"📁 {folder.name}",
+                    callback_data=f"set_folder_{folder_cache_id}_{folder.id}",
+                )
+            ]
+        )
+
+    SET_FOLDER_PATH_CACHE[folder_cache_id] = folder_cache
+    await safe_reply_text(
+        message,
+        "📂 **Select destination folder:**",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+@main_bot.on_callback_query(filters.regex(r"set_folder_"))
+async def set_folder_callback(client: Client, callback_query):
+    global SET_FOLDER_PATH_CACHE, BOT_MODE
+    user_id = callback_query.from_user.id if callback_query.from_user else 0
+    if not is_admin(user_id):
+        await callback_query.answer("❌ Access denied", show_alert=True)
+        return
+
+    try:
+        parts = callback_query.data.split("_")[2:]
+        folder_cache_id, folder_id = parts[0], parts[1]
+        folder_path_cache = SET_FOLDER_PATH_CACHE.get(int(folder_cache_id))
+        
+        if folder_path_cache is None:
+            await callback_query.answer("⚠️ Session expired. Please send /set_folder again.", show_alert=True)
+            await callback_query.message.delete()
+            return
+
+        folder_path, name = folder_path_cache.get(folder_id)
+        del SET_FOLDER_PATH_CACHE[int(folder_cache_id)]
+        BOT_MODE.set_folder(folder_path, name)
+        
+        await callback_query.answer(f"✅ Folder set to: {name}")
+        await callback_query.message.edit(
+            f"✅ **Upload folder set to:** `{name}`\n\nAll forwarded/sent files will now be saved in this directory."
+        )
+    except Exception as e:
+        logger.error(f"Error in set_folder_callback: {e}")
+
+@main_bot.on_callback_query(filters.regex(r"^btn_stats$"))
+async def stats_callback(client: Client, callback_query):
+    drive = ensure_drive_data()
+    analytics = drive.get_analytics_summary()
+    total_views = analytics.get("total_views", 0)
+    total_downloads = analytics.get("total_downloads", 0)
+    total_files = analytics.get("total_files", 0)
+    text = (
+        f"📊 **Drive Views & Stats Summary**\n\n"
+        f"📂 Total Files: {total_files}\n"
+        f"👁 Total Views / Streams: {total_views}\n"
+        f"📥 Total Downloads: {total_downloads}"
+    )
+    await callback_query.answer(text, show_alert=True)
+
+@main_bot.on_message(filters.command("current_folder") & filters.private)
+async def current_folder_handler(client: Client, message: Message):
+    global BOT_MODE
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+
+    folder_name = getattr(BOT_MODE, "current_folder_name", "/ (root directory)")
+    folder_path = getattr(BOT_MODE, "current_folder", "/")
+    await safe_reply_text(
+        message,
+        f"📁 **Current Upload Folder:** `{folder_name}`\n"
+        f"📍 **Internal Path:** `{folder_path}`"
+    )
+
+@main_bot.on_message(filters.command(["stats", "views"]) & filters.private)
+async def stats_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+
+    drive = ensure_drive_data()
+    analytics = drive.get_analytics_summary()
+    total_files = analytics.get("total_files", 0)
+    total_views = analytics.get("total_views", 0)
+    total_downloads = analytics.get("total_downloads", 0)
+    top_files = analytics.get("top_files", [])
+    recent_activity = analytics.get("recent_activity", [])
+
+    text = (
+        f"📊 **TG Drive Analytics & Member View Counts**\n\n"
+        f"📁 **Total Files in Drive:** `{total_files}`\n"
+        f"👁 **Total Views / Streams:** `{total_views}`\n"
+        f"📥 **Total Downloads:** `{total_downloads}`\n\n"
+    )
+
+    if top_files:
+        text += "🏆 **Most Viewed & Downloaded Files:**\n"
+        for idx, f in enumerate(top_files[:7], 1):
+            text += f"{idx}. **{f['name']}**\n   👁 `{f['views']} views` | 📥 `{f['downloads']} downloads`\n"
+    else:
+        text += "No files viewed yet.\n"
+
+    if recent_activity:
+        text += "\n🕒 **Recent Member Access Activity:**\n"
+        for act in recent_activity[:4]:
+            t_type = "🎬 Stream" if act.get("type") == "stream" else "📥 Download"
+            text += f"• `{act.get('time', '')}` - {t_type} on `{act.get('file_name', '')[:25]}` (IP: `{act.get('ip', 'N/A')}`)\n"
+
+    base_url = get_base_url()
+    buttons = []
+    if base_url:
+        buttons.append([InlineKeyboardButton("🌐 Open Web Drive Analytics", url=f"{base_url}/")])
+
+    reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+    await safe_reply_text(message, text, reply_markup=reply_markup)
+
+# Admin Management Commands
+@main_bot.on_message(filters.command(["addadmin", "add_admin"]) & filters.private)
+async def add_admin_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied. Only admins can add other admins.")
+        return
+
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    else:
+        parts = message.text.split()
+        if len(parts) > 1 and parts[1].strip().lstrip("-").isdigit():
+            target_id = int(parts[1].strip())
+
+    if not target_id:
+        await safe_reply_text(
+            message,
+            "ℹ️ **How to Add an Admin:**\n\n"
+            "• Option 1: Send `/addadmin <Telegram_User_ID>`\n"
+            "  *Example:* `/addadmin 1234567890`\n\n"
+            "• Option 2: Forward/Reply to any user's message with `/addadmin`"
+        )
+        return
+
+    success, msg = admin_manager.add_admin(target_id, added_by=caller_id)
+    await safe_reply_text(message, msg)
+
+@main_bot.on_message(filters.command(["deladmin", "removeadmin", "remove_admin", "del_admin"]) & filters.private)
+async def remove_admin_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied. Only admins can remove admins.")
+        return
+
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    else:
+        parts = message.text.split()
+        if len(parts) > 1 and parts[1].strip().lstrip("-").isdigit():
+            target_id = int(parts[1].strip())
+
+    if not target_id:
+        await safe_reply_text(
+            message,
+            "ℹ️ **How to Remove an Admin:**\n\n"
+            "• Option 1: Send `/deladmin <Telegram_User_ID>`\n"
+            "  *Example:* `/deladmin 1234567890`\n\n"
+            "• Option 2: Reply to the admin's message with `/deladmin`"
+        )
+        return
+
+    success, msg = admin_manager.remove_admin(target_id)
+    await safe_reply_text(message, msg)
+
+@main_bot.on_message(filters.command(["admins", "adminlist"]) & filters.private)
+async def list_admins_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied. Only admins can view the admin list.")
+        return
+
+    summary = admin_manager.get_all_admins_summary()
+    owners = summary.get("primary_owners", [])
+    dynamic = summary.get("dynamic_admins", [])
+
+    text = "🛡 **TG Drive Bot Admins**\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
+    text += "👑 **Primary Owner(s) (Environment):**\n"
+    if owners:
+        for oid in owners:
+            text += f"• `{oid}` (Super Admin)\n"
+    else:
+        text += "• *(None in TELEGRAM_ADMIN_IDS)*\n"
+
+    text += "\n👥 **Additional Admins (Added via Bot):**\n"
+    if dynamic:
+        for idx, adm in enumerate(dynamic, 1):
+            uid = adm.get("user_id")
+            by = adm.get("added_by", "Owner")
+            at = adm.get("added_at", "")
+            text += f"{idx}. `{uid}` (Added by `{by}` on `{at}`)\n"
+    else:
+        text += "• *No additional admins added yet. Use /addadmin <id> to add.*\n"
+
+    text += f"\n📊 **Total Active Admins:** `{summary.get('total_count', 0)}`\n"
+    text += "\n💡 *Use /addadmin <id> to add or /deladmin <id> to remove.*"
+    await safe_reply_text(message, text)
+
+# Manual IMDb search command
+@main_bot.on_message(filters.command("imdb") & filters.private)
+async def imdb_search_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied.")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await safe_reply_text(message, "ℹ️ **Usage:** `/imdb <Movie or Series Name>`\n*Example:* `/imdb Inception 2010`")
+        return
+
+    query = parts[1].strip()
+    status_msg = await safe_reply_text(message, f"🔍 Searching IMDb for `{query}`...")
+
+    imdb_info = await get_imdb_info(query)
+    if not imdb_info:
+        await safe_edit_text(status_msg, f"❌ No IMDb results found for `{query}`.")
+        return
+
+    caption = (
+        f"🎬 **{imdb_info.get('title')} ({imdb_info.get('year')})**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"⭐ **IMDb Rating:** `{imdb_info.get('rating', 'N/A')}/10`\n"
+        f"🎭 **Genre:** `{imdb_info.get('genre', 'N/A')}`\n"
+        f"⏳ **Runtime:** `{imdb_info.get('runtime', 'N/A')}`\n"
+        f"🗣 **Language:** `{imdb_info.get('language', 'N/A')}`\n"
+        f"🎬 **Director:** `{imdb_info.get('director', 'N/A')}`\n"
+        f"🌟 **Cast:** `{imdb_info.get('actors', 'N/A')}`\n\n"
+        f"📖 **Plot:** _{imdb_info.get('plot', 'N/A')}_\n"
+    )
+
+    buttons = []
+    if imdb_info.get("imdb_url"):
+        buttons.append([InlineKeyboardButton("🍿 View on IMDb", url=imdb_info["imdb_url"])])
+    markup = InlineKeyboardMarkup(buttons) if buttons else None
+
+    if imdb_info.get("poster"):
+        try:
+            await message.reply_photo(photo=imdb_info["poster"], caption=caption, reply_markup=markup)
+            await status_msg.delete()
+            return
+        except Exception as e:
+            logger.warning(f"Could not send IMDb photo: {e}")
+
+    await safe_edit_text(status_msg, caption, reply_markup=markup)
+
+# URL Shortener status & test command
+@main_bot.on_message(filters.command("shortener") & filters.private)
+async def shortener_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied.")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip().startswith(("http://", "https://")):
+        test_url = parts[1].strip()
+        if not is_shortener_configured():
+            await safe_reply_text(
+                message,
+                "⚠️ Shortener is not configured yet.\nSet `SHORTENER_URL` and `SHORTENER_API` in your environment variables."
+            )
+            return
+        msg = await safe_reply_text(message, "⏳ Testing URL shortener...")
+        short = await shorten_url(test_url)
+        await safe_edit_text(
+            msg,
+            f"🔗 **Shortener Test Result**\n\n"
+            f"• **Provider:** `{get_shortener_host() or 'Unknown'}`\n"
+            f"• **Shortened:** `{short}`"
+        )
+        return
+
+    configured = is_shortener_configured()
+    host = get_shortener_host()
+    how_to = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
+    link_type = getattr(config, "SHORTEN_LINK_TYPE", "download")
+    wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
+    post_channels = getattr(config, "POST_CHANNELS", []) or []
+    post_ch_text = ", ".join(str(c) for c in post_channels) if post_channels else "Not set (set POST_CHANNEL)"
+    idx_batch = getattr(config, "INDEX_BATCH_SIZE", 200)
+    idx_save = getattr(config, "INDEX_SAVE_INTERVAL", 1000)
+
+    text = (
+        "🔗 **Shortener, Auto-Post & Bulk Index Settings**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"• **Shortener Status:** {'✅ Enabled' if configured else '⚠️ Not configured'}\n"
+        f"• **Provider Host:** `{host or 'Not set (set SHORTENER_URL)'}`\n"
+        f"• **API Key:** `{'Configured' if getattr(config, 'SHORTENER_API', '') else 'Not set (set SHORTENER_API)'}`\n"
+        f"• **Link Mode:** `{link_type}` (`download` = direct download after shortener)\n"
+        f"• **How to Download URL:** `{how_to or 'Not set (set HOW_TO_DOWNLOAD_URL)'}`\n"
+        f"• **Multi-Quality Group Wait:** `{wait_sec}s` (`MOVIE_BATCH_WAIT`)\n"
+        f"• **Auto-Post Channel(s):** `{post_ch_text}`\n"
+        f"• **Bulk Index Batch / Save:** `{idx_batch}` msgs / every `{idx_save}` files\n\n"
+        "💡 Send `/shortener https://example.com` to test your shortener!"
+    )
+    await safe_reply_text(message, text)
+
+
+async def _flush_movie_batch(batch_key: tuple):
+    """Waits for the debounce window, then publishes one combined poster post with sizes, direct download links, and auto-post."""
+    async with _BATCH_LOCK:
+        batch = PENDING_MOVIE_BATCHES.get(batch_key)
+    if not batch:
+        return
+
+    wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
+    try:
+        await asyncio.sleep(wait_sec)
+    except asyncio.CancelledError:
+        return
+
+    async with _BATCH_LOCK:
+        batch = PENDING_MOVIE_BATCHES.pop(batch_key, None)
+    if not batch or not batch.get("items"):
+        return
+
+    anchor_msg: Message = batch["anchor_message"]
+    status_msg: Message = batch["status_message"]
+    items: list = batch["items"]
+    base_url = get_base_url()
+    how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
+    shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "download")
+
+    try:
+        await safe_edit_text(
+            status_msg,
+            f"⏳ Preparing movie poster & shortening {len(items)} link(s)..."
+        )
+
+        # Fetch IMDb info once using the first file's name
+        imdb_info = None
+        if getattr(config, "ENABLE_IMDB", True):
+            try:
+                imdb_info = await get_imdb_info(items[0]["file_name"])
+            except Exception as e:
+                logger.warning(f"Error fetching IMDb info for batch: {e}")
+
+        # Parse resolution, quality, audio for each uploaded file
+        for item in items:
+            details = extract_media_details(item["file_name"], imdb_info)
+            item["resolution"] = details["resolution"]
+            item["resolution_order"] = details["resolution_order"]
+            item["source_quality"] = details["source_quality"]
+            item["audio"] = details["audio"]
+
+        # Sort lowest -> highest resolution (e.g. 480p, 720p, 1080p, 2160p)
+        items.sort(key=lambda x: (x.get("resolution_order", 9999), x.get("file_size", 0)))
+
+        # Disambiguate duplicate resolutions (e.g., two 720p files)
+        res_counts = {}
+        for item in items:
+            r = item["resolution"]
+            res_counts[r] = res_counts.get(r, 0) + 1
+        seen_counts = {}
+        for item in items:
+            r = item["resolution"]
+            if res_counts[r] > 1:
+                seen_counts[r] = seen_counts.get(r, 0) + 1
+                item["quality_label"] = f"{r} #{seen_counts[r]}"
+            else:
+                item["quality_label"] = r
+
+        # Concurrently shorten URLs for all items (bounded to avoid shortener rate limits)
+        shortener_sem = asyncio.Semaphore(4)
+
+        async def _shorten_item(it: dict):
+            if not base_url:
+                it["short_stream_url"] = ""
+                it["short_download_url"] = ""
+                return
+            async with shortener_sem:
+                if shorten_type == "both":
+                    s_url, d_url = await asyncio.gather(
+                        shorten_url(it["stream_url"]),
+                        shorten_url(it["download_url"]),
+                    )
+                    it["short_stream_url"] = s_url
+                    it["short_download_url"] = d_url
+                elif shorten_type == "stream":
+                    s_url = await shorten_url(it["stream_url"])
+                    it["short_stream_url"] = s_url
+                    it["short_download_url"] = it["download_url"]
+                else:
+                    d_url = await shorten_url(it["download_url"])
+                    it["short_download_url"] = d_url
+                    it["short_stream_url"] = it["stream_url"]
+
+        await asyncio.gather(*[_shorten_item(it) for it in items])
+
+        # Build movie display title, release date, quality & audio
+        clean_title, parsed_year = clean_movie_title(items[0]["file_name"])
+        if imdb_info:
+            display_title = imdb_info.get("title") or clean_title
+            year_val = imdb_info.get("year") or parsed_year or ""
+            if year_val and year_val != "N/A" and str(year_val) not in display_title:
+                display_title = f"{display_title} ({year_val})"
+            released = imdb_info.get("released")
+            release_date = released if released and released != "N/A" else (year_val if year_val and year_val != "N/A" else "")
+            rating = imdb_info.get("rating", "")
+        else:
+            display_title = f"{clean_title} ({parsed_year})" if parsed_year else (clean_title or items[0]["file_name"])
+            release_date = parsed_year or ""
+            rating = ""
+
+        # Aggregate unique source quality & audio values across all uploaded files
+        qualities = []
+        audios = []
+        for it in items:
+            if it["source_quality"] and it["source_quality"] not in qualities:
+                qualities.append(it["source_quality"])
+            if it["audio"] and it["audio"] not in audios:
+                audios.append(it["audio"])
+
+        quality_text = " / ".join(qualities) if qualities else "HDRip"
+        audio_text = " / ".join(audios) if audios else "Original"
+
+        # If WEBSITE_URL isn't configured, notify admin clearly
+        if not base_url:
+            lines = [
+                f"✅ **{len(items)} File(s) Uploaded Successfully!**",
+                f"🎬 **Movie:** `{display_title}`",
+                "",
+                "⚠️ Set `WEBSITE_URL` in your environment variables (e.g. `https://your-app.koyeb.app`) to generate shortened direct download links!",
+            ]
+            for it in items:
+                lines.append(f"• **{it['quality_label']} ({it['size_str']})** — `{it['file_path']}`")
+            await safe_edit_text(status_msg, "\n".join(lines))
+            return
+
+        # Build inline buttons with file size right next to each quality
+        keyboard_buttons = []
+        for it in items:
+            sz = it.get("size_str", "")
+            sz_tag = f" • {sz}" if sz else ""
+            if shorten_type == "both":
+                keyboard_buttons.append([
+                    InlineKeyboardButton(f"📥 {it['quality_label']}{sz_tag}", url=it["short_download_url"]),
+                    InlineKeyboardButton(f"🎬 {it['quality_label']} Watch", url=it["short_stream_url"]),
+                ])
+            elif shorten_type == "stream":
+                keyboard_buttons.append([
+                    InlineKeyboardButton(f"🎬 {it['quality_label']}{sz_tag}", url=it["short_stream_url"]),
+                ])
+            else:
+                keyboard_buttons.append([
+                    InlineKeyboardButton(f"📥 {it['quality_label']}{sz_tag}", url=it["short_download_url"]),
+                ])
+
+        if how_to_url and how_to_url.startswith(("http://", "https://")):
+            keyboard_buttons.append([InlineKeyboardButton("❓ How to Download", url=how_to_url)])
+
+        if imdb_info and imdb_info.get("imdb_url"):
+            keyboard_buttons.append([InlineKeyboardButton("🍿 IMDb Info", url=imdb_info["imdb_url"])])
+
+        reply_markup = InlineKeyboardMarkup(keyboard_buttons) if keyboard_buttons else None
+
+        full_caption = format_movie_batch_caption(
+            title=display_title,
+            release_date=release_date,
+            quality=quality_text,
+            audio=audio_text,
+            entries=items,
+            how_to_download_url=how_to_url,
+            rating=rating,
+            shorten_link_type=shorten_type,
+            include_header=True,
+            include_links=True,
+        )
+        header_caption = format_movie_batch_caption(
+            title=display_title,
+            release_date=release_date,
+            quality=quality_text,
+            audio=audio_text,
+            entries=items,
+            how_to_download_url=how_to_url,
+            rating=rating,
+            shorten_link_type=shorten_type,
+            include_header=True,
+            include_links=False,
+        )
+        links_text = format_movie_batch_caption(
+            title=display_title,
+            release_date=release_date,
+            quality=quality_text,
+            audio=audio_text,
+            entries=items,
+            how_to_download_url=how_to_url,
+            rating=rating,
+            shorten_link_type=shorten_type,
+            include_header=False,
+            include_links=True,
+        )
+
+        poster = imdb_info.get("poster") if imdb_info else None
+        sent_photo = False
+        if poster:
+            try:
+                if len(full_caption) <= 1024:
+                    await _run_with_floodwait(
+                        lambda: anchor_msg.reply_photo(
+                            photo=poster,
+                            caption=full_caption,
+                            reply_markup=reply_markup,
+                        )
+                    )
+                else:
+                    await _run_with_floodwait(
+                        lambda: anchor_msg.reply_photo(photo=poster, caption=header_caption[:1024])
+                    )
+                    await safe_reply_text(anchor_msg, links_text, reply_markup=reply_markup)
+                sent_photo = True
+            except Exception as e:
+                logger.warning(f"Could not reply with movie poster photo: {e}")
+
+        if not sent_photo:
+            await safe_edit_text(status_msg, full_caption, reply_markup=reply_markup)
+
+        # Auto-post to configured Telegram channel(s)
+        posted_count, failed_channels = await _post_to_channels(
+            poster=poster,
+            full_caption=full_caption,
+            header_caption=header_caption,
+            links_text=links_text,
+            reply_markup=reply_markup,
+        )
+
+        if sent_photo:
+            if posted_count > 0 or failed_channels:
+                ch_note = f"✅ Auto-posted to **{posted_count}** channel(s)."
+                if failed_channels:
+                    ch_note += f"\n⚠️ Failed: `{', '.join(failed_channels)}` (check bot is Admin with Post permission)."
+                try:
+                    await safe_edit_text(status_msg, ch_note)
+                except Exception:
+                    pass
+            else:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+        elif posted_count > 0 or failed_channels:
+            ch_note = f"📢 Auto-posted to **{posted_count}** channel(s)."
+            if failed_channels:
+                ch_note += f" Failed: `{', '.join(failed_channels)}`"
+            try:
+                await safe_reply_text(anchor_msg, ch_note)
+            except Exception:
+                pass
+
+    except Exception as e:
+        logger.error(f"Error flushing movie batch: {e}")
+        await safe_edit_text(status_msg, f"❌ **Post Generation Failed:** `{str(e)}`")
+
+
+# Bulk Channel Indexing Commands (supports 100,000+ files error-free)
+@main_bot.on_message(filters.command("index_status") & filters.private)
+async def index_status_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied.")
+        return
+
+    drive = ensure_drive_data()
+    total_in_drive = drive.get_file_count()
+    st = _INDEX_STATE
+    elapsed = (time.time() - st["started_at"]) if st["running"] and st["started_at"] else (st["finished_at"] - st["started_at"] if st["finished_at"] and st["started_at"] else 0)
+    speed = (st["processed"] / elapsed) if elapsed > 0 else 0.0
+    remaining = max(0, st["total"] - st["processed"])
+    eta = _format_eta(remaining / speed) if st["running"] and speed > 0 else "N/A"
+    pct = (st["processed"] / st["total"] * 100) if st["total"] > 0 else 0.0
+
+    text = (
+        "📦 **Bulk Index Status**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"• **State:** `{st['status']}`\n"
+        f"• **Source Chat:** `{st['source_chat'] or 'None'}` ({'Direct Zero-Copy' if st['same_channel'] else 'Copy + Index'})\n"
+        f"• **Range:** `{st['start_id']} → {st['end_id']}`\n"
+        f"• **Progress:** `{st['processed']:,} / {st['total']:,}` (`{pct:.1f}%`)\n"
+        f"• **Newly Indexed:** `{st['indexed']:,}`\n"
+        f"• **Skipped (Duplicate):** `{st['skipped_dup']:,}`\n"
+        f"• **Skipped (Empty/Non-Media):** `{st['skipped_empty']:,}`\n"
+        f"• **Failed:** `{st['failed']:,}`\n"
+        f"• **Speed:** `{speed:.1f} msg/s` | **ETA:** `{eta}`\n\n"
+        f"🗄 **Total Files in Drive:** `{total_in_drive:,}`"
+    )
+    await safe_reply_text(message, text)
+
+
+@main_bot.on_message(filters.command("index_stop") & filters.private)
+async def index_stop_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied.")
+        return
+
+    if not _INDEX_STATE["running"]:
+        await safe_reply_text(message, "ℹ️ No bulk indexing job is currently running.")
+        return
+
+    _INDEX_STATE["stop_requested"] = True
+    await safe_reply_text(message, "🛑 Stop requested! Current batch will finish and all indexed files will be saved safely.")
+
+
+async def _run_bulk_index(
+    client: Client,
+    status_msg: Message,
+    source_chat,
+    start_id: int,
+    end_id: int,
+    target_folder: str,
+    target_folder_name: str,
+):
+    drive = ensure_drive_data()
+    same_channel = str(source_chat) == str(config.STORAGE_CHANNEL)
+    batch_size = getattr(config, "INDEX_BATCH_SIZE", 200)
+    save_interval = getattr(config, "INDEX_SAVE_INTERVAL", 1000)
+    total = end_id - start_id + 1
+
+    _INDEX_STATE.update({
+        "running": True,
+        "stop_requested": False,
+        "source_chat": source_chat,
+        "start_id": start_id,
+        "end_id": end_id,
+        "total": total,
+        "processed": 0,
+        "indexed": 0,
+        "skipped_dup": 0,
+        "skipped_empty": 0,
+        "failed": 0,
+        "started_at": time.time(),
+        "finished_at": 0.0,
+        "same_channel": same_channel,
+        "status": "running",
+    })
+
+    unsaved_new = 0
+    last_ui_update = 0.0
+
+    async def _update_progress(force: bool = False, final_label: str = ""):
+        nonlocal last_ui_update
+        now = time.time()
+        if not force and (now - last_ui_update) < 10.0:
+            return
+        last_ui_update = now
+        elapsed = max(0.1, now - _INDEX_STATE["started_at"])
+        proc = _INDEX_STATE["processed"]
+        speed = proc / elapsed
+        eta = _format_eta(max(0, total - proc) / speed) if speed > 0 and not final_label else "Done"
+        pct = (proc / total * 100) if total > 0 else 100.0
+        header = final_label or "⏳ **Bulk Indexing Running...**"
+        text = (
+            f"{header}\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Source:** `{source_chat}` ({'Zero-Copy' if same_channel else 'Copy + Index'})\n"
+            f"• **Folder:** `{target_folder_name}`\n"
+            f"• **Range:** `{start_id:,} → {end_id:,}`\n"
+            f"• **Progress:** `{proc:,} / {total:,}` (`{pct:.1f}%`)\n"
+            f"• **Indexed:** `{_INDEX_STATE['indexed']:,}`\n"
+            f"• **Duplicates Skipped:** `{_INDEX_STATE['skipped_dup']:,}`\n"
+            f"• **Empty/Non-Media:** `{_INDEX_STATE['skipped_empty']:,}`\n"
+            f"• **Failed:** `{_INDEX_STATE['failed']:,}`\n"
+            f"• **Speed:** `{speed:.1f} msg/s` | **ETA:** `{eta}`\n"
+            f"\n💡 Use /index_stop anytime to stop safely."
+        )
+        try:
+            await safe_edit_text(status_msg, text)
+        except Exception:
+            pass
+
+    try:
+        for chunk_start in range(start_id, end_id + 1, batch_size):
+            if _INDEX_STATE["stop_requested"]:
+                break
+
+            chunk_end = min(chunk_start + batch_size - 1, end_id)
+            id_batch = list(range(chunk_start, chunk_end + 1))
+
+            try:
+                messages = await _run_with_floodwait(
+                    lambda ids=id_batch: client.get_messages(source_chat, ids),
+                    max_retries=5,
+                )
+            except Exception as batch_err:
+                logger.error(f"Bulk index batch {chunk_start}-{chunk_end} failed: {batch_err}")
+                _INDEX_STATE["failed"] += len(id_batch)
+                _INDEX_STATE["processed"] += len(id_batch)
+                await _update_progress()
+                await asyncio.sleep(2.0)
+                continue
+
+            if not isinstance(messages, list):
+                messages = [messages] if messages else []
+
+            for msg in messages:
+                if _INDEX_STATE["stop_requested"]:
+                    break
+
+                _INDEX_STATE["processed"] += 1
+                if msg is None or getattr(msg, "empty", False) or getattr(msg, "service", False):
+                    _INDEX_STATE["skipped_empty"] += 1
+                    continue
+
+                try:
+                    media = get_media_from_message(msg)
+                    if not media:
+                        _INDEX_STATE["skipped_empty"] += 1
+                        continue
+
+                    if same_channel:
+                        if drive.has_msg_id(msg.id):
+                            _INDEX_STATE["skipped_dup"] += 1
+                            continue
+                        file_name = get_name(msg)
+                        file_size = getattr(media, "file_size", 0) or 0
+                        drive.new_file(target_folder, file_name, msg.id, file_size, save_now=False)
+                    else:
+                        copied = await _copy_with_retry(msg, config.STORAGE_CHANNEL, max_retries=5)
+                        copied_media = get_media_from_message(copied)
+                        if not copied_media:
+                            _INDEX_STATE["skipped_empty"] += 1
+                            continue
+                        if drive.has_msg_id(copied.id):
+                            _INDEX_STATE["skipped_dup"] += 1
+                            continue
+                        file_name = get_name(copied)
+                        file_size = getattr(copied_media, "file_size", 0) or 0
+                        drive.new_file(target_folder, file_name, copied.id, file_size, save_now=False)
+                        await asyncio.sleep(0.25)
+
+                    _INDEX_STATE["indexed"] += 1
+                    unsaved_new += 1
+
+                    if unsaved_new >= save_interval:
+                        await drive.save_async(quiet=True)
+                        unsaved_new = 0
+                except Exception as item_err:
+                    logger.warning(f"Bulk index skipped msg {getattr(msg, 'id', '?')}: {item_err}")
+                    _INDEX_STATE["failed"] += 1
+
+            await _update_progress()
+            await asyncio.sleep(0.2 if same_channel else 0.5)
+
+        if unsaved_new > 0 or getattr(drive, "_dirty_on_disk", False):
+            await drive.save_async(quiet=True)
+
+        _INDEX_STATE["finished_at"] = time.time()
+        stopped = _INDEX_STATE["stop_requested"]
+        _INDEX_STATE["status"] = "stopped" if stopped else "completed"
+        label = "🛑 **Bulk Indexing Stopped (Progress Saved)**" if stopped else "✅ **Bulk Indexing Completed!**"
+        await _update_progress(force=True, final_label=label)
+        logger.info(
+            f"Bulk index {_INDEX_STATE['status']}: indexed={_INDEX_STATE['indexed']}, "
+            f"dup={_INDEX_STATE['skipped_dup']}, empty={_INDEX_STATE['skipped_empty']}, failed={_INDEX_STATE['failed']}"
+        )
+    except Exception as fatal_err:
+        logger.error(f"Bulk index fatal error: {fatal_err}")
+        _INDEX_STATE["status"] = f"error: {fatal_err}"
+        _INDEX_STATE["finished_at"] = time.time()
+        try:
+            await drive.save_async(quiet=True)
+        except Exception:
+            pass
+        await _update_progress(force=True, final_label=f"❌ **Bulk Indexing Error (Saved Progress):** `{fatal_err}`")
+    finally:
+        _INDEX_STATE["running"] = False
+
+
+@main_bot.on_message(filters.command("index") & filters.private)
+async def index_handler(client: Client, message: Message):
+    caller_id = message.from_user.id if message.from_user else 0
+    if not is_admin(caller_id):
+        await safe_reply_text(message, "❌ Access denied.")
+        return
+
+    if _INDEX_STATE["running"]:
+        await safe_reply_text(message, "⚠️ A bulk indexing job is already running! Use /index_status or /index_stop.")
+        return
+
+    parts = message.text.split()
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        source_chat = config.STORAGE_CHANNEL
+        start_id, end_id = int(parts[1]), int(parts[2])
+    elif len(parts) == 4 and parts[2].isdigit() and parts[3].isdigit():
+        source_chat = _parse_chat_target(parts[1])
+        start_id, end_id = int(parts[2]), int(parts[3])
+    else:
+        await safe_reply_text(
+            message,
+            "📦 **Bulk Index Usage (Up to 100,000+ Files):**\n\n"
+            "• **Same Storage Channel (Fastest Zero-Copy):**\n"
+            "  `/index <start_msg_id> <end_msg_id>`\n"
+            "  *Example:* `/index 1 100000`\n\n"
+            "• **Another Channel (Copy + Index):**\n"
+            "  `/index <@channel or -100id> <start_msg_id> <end_msg_id>`\n"
+            "  *Example:* `/index -1001234567890 1 50000`\n\n"
+            "💡 Make sure the bot is Admin in the source channel.\n"
+            "• Check progress: `/index_status`\n"
+            "• Stop safely anytime: `/index_stop`"
+        )
+        return
+
+    if start_id < 1 or end_id < start_id:
+        await safe_reply_text(message, "⚠️ Invalid message ID range. Ensure `1 <= start_id <= end_id`.")
+        return
+
+    target_folder = getattr(BOT_MODE, "current_folder", "/") if BOT_MODE else "/"
+    target_folder_name = getattr(BOT_MODE, "current_folder_name", "/ (root directory)") if BOT_MODE else "/ (root directory)"
+
+    status_msg = await safe_reply_text(
+        message,
+        f"🚀 Starting bulk index of `{end_id - start_id + 1:,}` messages from `{source_chat}` into `{target_folder_name}`..."
+    )
+    asyncio.create_task(
+        _run_bulk_index(client, status_msg, source_chat, start_id, end_id, target_folder, target_folder_name)
+    )
+
+
+# File handler for all Telegram media types
+@main_bot.on_message(
+    filters.private
+    & (
+        filters.document
+        | filters.video
+        | filters.audio
+        | filters.photo
+        | filters.sticker
+        | filters.voice
+        | filters.video_note
+        | filters.animation
+    )
+)
+async def file_handler(client: Client, message: Message):
+    """
+    Receives file(s) in bot mode, stores in Telegram channel, registers in TG Drive.
+    - Video/movie files sent together (or as a media group) are automatically grouped
+      into ONE post with IMDb poster, name, release date, quality + file size (MB/GB),
+      audio, shortened direct download links, 'How to Download', and auto-posted to POST_CHANNEL.
+    - Other files reply immediately with shortened direct download link & auto-post.
+    - Debounced atomic saving & FloodWait retry handle large upload bursts error-free.
+    """
+    global BOT_MODE
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(
+            message,
+            f"❌ **Upload Access Denied**\n\nYour Telegram User ID is `{user_id}`.\nAsk an admin to run `/addadmin {user_id}` or add your ID to `TELEGRAM_ADMIN_IDS` in environment variables."
+        )
+        return
+
+    try:
+        # Copy file to storage channel safely with FloodWait retry & bounded concurrency
+        copied_message = await _copy_with_retry(message, config.STORAGE_CHANNEL, max_retries=5)
+        media = get_media_from_message(copied_message)
+
+        if not media:
+            await safe_reply_text(message, "❌ Could not read media from message.")
+            return
+
+        file_name = get_name(copied_message)
+        file_size = getattr(media, "file_size", 0) or 0
+        formatted_size = format_bytes(file_size)
+
+        current_folder = getattr(BOT_MODE, "current_folder", "/") if BOT_MODE else "/"
+        current_folder_name = getattr(BOT_MODE, "current_folder_name", "/ (root directory)") if BOT_MODE else "/ (root directory)"
+
+        drive = ensure_drive_data()
+        new_file_item = drive.new_file(
+            current_folder,
+            file_name,
+            copied_message.id,
+            file_size,
+            save_now=False,
+        )
+        _schedule_debounced_save(delay=3.0)
+
+        file_id = new_file_item.id if new_file_item else getattr(new_file_item, "id", None)
+        raw_folder = current_folder.strip("/")
+        file_path = "/" + (raw_folder + "/" + file_id if raw_folder else file_id)
+
+        base_url = get_base_url()
+        video_exts = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".ogv", ".m4v", ".flv", ".wmv")
+        audio_exts = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
+        lower_name = file_name.lower()
+        is_video = lower_name.endswith(video_exts) or bool(getattr(message, "video", None))
+        is_streamable = is_video or lower_name.endswith(audio_exts)
+
+        # &download=1 forces Content-Disposition: attachment so download starts directly after shortener finishes
+        download_url = f"{base_url}/file?path={file_path}&download=1" if base_url else ""
+        stream_url = f"{base_url}/stream?path={file_path}" if base_url else ""
+        folder_url = f"{base_url}/?path={current_folder}" if base_url else ""
+
+        # Group video/movie uploads together so 480p + 720p + 1080p create ONE poster post
+        if is_video:
+            clean_title, _ = clean_movie_title(file_name)
+            norm_title = (clean_title or file_name).lower().strip()
+            mg_id = getattr(message, "media_group_id", None)
+            batch_id = f"mg:{mg_id}" if mg_id else f"title:{norm_title}"
+            batch_key = (user_id, batch_id)
+
+            item_entry = {
+                "file_name": file_name,
+                "file_size": file_size,
+                "size_str": formatted_size,
+                "file_path": file_path,
+                "folder_name": current_folder_name,
+                "download_url": download_url,
+                "stream_url": stream_url,
+                "folder_url": folder_url,
+            }
+
+            wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
+            async with _BATCH_LOCK:
+                existing = PENDING_MOVIE_BATCHES.get(batch_key)
+                if existing:
+                    old_task = existing.get("task")
+                    if old_task and not old_task.done():
+                        old_task.cancel()
+                    existing["items"].append(item_entry)
+                    count = len(existing["items"])
+                    status_to_edit = existing.get("status_message")
+                    if status_to_edit is not None:
+                        existing["task"] = asyncio.create_task(_flush_movie_batch(batch_key))
+                    is_new_batch = False
+                else:
+                    is_new_batch = True
+                    status_to_edit = None
+                    batch_data = {
+                        "anchor_message": message,
+                        "status_message": None,
+                        "items": [item_entry],
+                        "task": None,
+                    }
+                    PENDING_MOVIE_BATCHES[batch_key] = batch_data
+
+            if is_new_batch:
+                status_msg = await safe_reply_text(
+                    message,
+                    f"⏳ Added **1** quality file ({formatted_size}) for `{clean_title or file_name}`... waiting {wait_sec}s for more qualities (480p/720p/1080p)!"
+                )
+                async with _BATCH_LOCK:
+                    if batch_key in PENDING_MOVIE_BATCHES:
+                        b = PENDING_MOVIE_BATCHES[batch_key]
+                        b["status_message"] = status_msg
+                        old_task = b.get("task")
+                        if old_task and not old_task.done():
+                            old_task.cancel()
+                        b["task"] = asyncio.create_task(_flush_movie_batch(batch_key))
+            elif status_to_edit is not None:
+                try:
+                    await safe_edit_text(
+                        status_to_edit,
+                        f"⏳ Added **{count}** quality file(s) for `{clean_title or file_name}`... waiting {wait_sec}s for more qualities!"
+                    )
+                except Exception:
+                    pass
+            return
+
+        # Non-video files: respond immediately (with shortened direct download link & auto-post)
+        status_msg = await safe_reply_text(message, "⏳ Processing and indexing your file...")
+
+        if base_url:
+            shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "download")
+            if shorten_type == "both" and is_streamable:
+                short_dl, short_stream = await asyncio.gather(
+                    shorten_url(download_url),
+                    shorten_url(stream_url),
+                )
+            elif shorten_type == "stream" and is_streamable:
+                short_stream = await shorten_url(stream_url)
+                short_dl = download_url
+            else:
+                short_dl = await shorten_url(download_url)
+                short_stream = stream_url if is_streamable else ""
+
+            how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
+
+            keyboard_buttons = [
+                [InlineKeyboardButton(f"📥 Direct Download • {formatted_size}", url=short_dl)]
+            ]
+            if is_streamable:
+                keyboard_buttons.append([InlineKeyboardButton("🎬 Stream Online", url=short_stream)])
+            keyboard_buttons.append([InlineKeyboardButton("📂 Open In Web Drive", url=folder_url)])
+            if how_to_url and how_to_url.startswith(("http://", "https://")):
+                keyboard_buttons.append([InlineKeyboardButton("❓ How to Download", url=how_to_url)])
+
+            reply_text = (
+                f"✅ **File Uploaded Successfully!**\n\n"
+                f"📄 **File Name:** `{file_name}`\n"
+                f"💾 **File Size:** `{formatted_size}`\n"
+                f"📁 **Folder:** `{current_folder_name}`\n\n"
+                f"⚡ **Direct Download Link:**\n{short_dl}\n"
+            )
+            if is_streamable:
+                reply_text += f"\n🎬 **Stream Link:**\n{short_stream}\n"
+            if how_to_url and how_to_url.startswith(("http://", "https://")):
+                reply_text += f"\n❓ **How to Download:** {how_to_url}"
+
+            markup = InlineKeyboardMarkup(keyboard_buttons)
+            await safe_edit_text(status_msg, reply_text, reply_markup=markup)
+
+            # Auto-post non-video file to configured POST_CHANNEL(s)
+            ch_markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"📥 Direct Download • {formatted_size}", url=short_dl)],
+                *([[InlineKeyboardButton("❓ How to Download", url=how_to_url)]] if how_to_url and how_to_url.startswith(("http://", "https://")) else []),
+            ])
+            await _post_to_channels(full_caption=reply_text, reply_markup=ch_markup)
+        else:
+            reply_text = (
+                f"✅ **File Uploaded Successfully!**\n\n"
+                f"📄 **File Name:** `{file_name}`\n"
+                f"💾 **File Size:** `{formatted_size}`\n"
+                f"📁 **Folder:** `{current_folder_name}`\n"
+                f"📍 **File Path:** `{file_path}`\n\n"
+                f"⚠️ *Set `WEBSITE_URL` in your Koyeb environment variables to generate clickable links!*"
+            )
+            await safe_edit_text(status_msg, reply_text)
+
+    except Exception as e:
+        logger.error(f"Error handling file upload in bot mode: {e}")
+        await safe_reply_text(message, f"❌ **Upload Failed:** `{str(e)}`")
+
+
+async def start_bot_mode(d, b):
+    global DRIVE_DATA, BOT_MODE
+    DRIVE_DATA = d
+    BOT_MODE = b
+    logger.info("Starting Main Bot (Bot Mode)")
+    if not getattr(main_bot, "is_connected", False):
+        await main_bot.start()
+    try:
+        await main_bot.send_message(
+            config.STORAGE_CHANNEL, "🚀 Main Bot Started -> TG Drive Bot Mode Enabled"
+        )
+    except Exception as e:
+        logger.warning(f"Could not send bot start notification to channel: {e}")
+    logger.info("Main Bot Started successfully with multi-quality movie posts & URL shortener support.")
