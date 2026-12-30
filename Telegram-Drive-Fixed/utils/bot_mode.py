@@ -492,6 +492,43 @@ async def track_bot_member(client: Client, message: Message):
 @main_bot.on_message(filters.command(["start", "help"]) & filters.private)
 async def start_handler(client: Client, message: Message):
     user_id = message.from_user.id if message.from_user else 0
+    cmd_args = getattr(message, "command", None) or []
+
+    # Deep-link from VideoPlayer.html "Telegram Bot Download" button: /start file_<id>
+    if len(cmd_args) >= 2 and str(cmd_args[1]).startswith("file_"):
+        import re as _re
+        req_id = str(cmd_args[1])[5:].strip()
+        if not _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", req_id):
+            await safe_reply_text(message, "❌ Invalid file link.")
+            return
+        drive = ensure_drive_data()
+        target_file = drive.find_file_by_id(req_id)
+        if not target_file:
+            await safe_reply_text(message, "❌ File not found or may have been removed.")
+            return
+        file_chat_id = getattr(target_file, "chat_id", None) or config.STORAGE_CHANNEL
+        file_msg_id = getattr(target_file, "file_id", None)
+        if not file_msg_id:
+            await safe_reply_text(message, "❌ File is unavailable.")
+            return
+        try:
+            await _run_with_floodwait(
+                lambda: client.copy_message(
+                    chat_id=message.chat.id,
+                    from_chat_id=file_chat_id,
+                    message_id=file_msg_id,
+                )
+            )
+            try:
+                target_file.record_access(client_ip=f"tg:{user_id}", user_agent="TelegramBot", is_download=True)
+                drive.isUpdated = True
+                _schedule_debounced_save(delay=5.0)
+            except Exception:
+                pass
+        except Exception as send_err:
+            logger.error(f"Bot deep-link delivery failed for {req_id}: {send_err}")
+            await safe_reply_text(message, "❌ Could not send file right now. Please try again in a moment.")
+        return
 
     if not is_admin(user_id):
         unauth_text = (

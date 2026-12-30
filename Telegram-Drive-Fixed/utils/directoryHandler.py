@@ -298,6 +298,25 @@ class NewDriveData:
             return True
         return self.find_duplicate_path(msg_id=msg_id, chat_id=chat_id, unique_id=unique_id, name=name, size=size) is not None
 
+    def find_file_by_id(self, target_id: str):
+        """Finds and returns a File object anywhere in Drive by its short Drive ID."""
+        if not target_id:
+            return None
+        tid = str(target_id).strip()
+        root_dir = self.contents.get("/") if isinstance(self.contents, dict) else None
+        if root_dir is None:
+            return None
+        stack = [root_dir]
+        while stack:
+            folder = stack.pop()
+            for item_id, item in getattr(folder, "contents", {}).items():
+                item_type = getattr(item, "type", "")
+                if item_type == "file" and str(item_id) == tid:
+                    return item
+                elif item_type == "folder":
+                    stack.append(item)
+        return None
+
     def _ensure_posted_sets(self):
         for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
             val = getattr(self, attr, None)

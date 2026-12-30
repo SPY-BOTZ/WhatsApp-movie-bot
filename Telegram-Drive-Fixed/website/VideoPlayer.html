@@ -3,11 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TG Drive - Fast Media Player</title>
+    <title>SPYBOTZ - Media Player</title>
     <link href="https://vjs.zencdn.net/8.10.0/video-js.min.css" rel="stylesheet">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     <style>
         * {
             box-sizing: border-box;
@@ -23,7 +23,26 @@
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            padding: 20px 16px;
+            padding: 20px 14px 28px;
+        }
+        .brand-hero {
+            width: 100%;
+            max-width: 900px;
+            text-align: center;
+            margin-bottom: 14px;
+            padding: 8px 0 4px;
+        }
+        .brand-name {
+            font-size: clamp(2.4rem, 11vw, 4rem);
+            font-weight: 900;
+            letter-spacing: 0.14em;
+            line-height: 1.05;
+            text-transform: uppercase;
+            background: linear-gradient(90deg, #38bdf8 0%, #58a6ff 50%, #34d399 100%);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            text-shadow: 0 4px 28px rgba(56, 189, 248, 0.25);
         }
         .header {
             width: 100%;
@@ -31,10 +50,10 @@
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 16px;
+            margin-bottom: 12px;
         }
         .title {
-            font-size: 1.25rem;
+            font-size: 1.05rem;
             font-weight: 700;
             display: flex;
             align-items: center;
@@ -45,11 +64,12 @@
             color: #8b949e;
             text-decoration: none;
             font-size: 0.875rem;
-            padding: 6px 12px;
-            border-radius: 6px;
+            padding: 7px 12px;
+            border-radius: 8px;
             background: #161b22;
             border: 1px solid #30363d;
             transition: all 0.2s;
+            white-space: nowrap;
         }
         .back-link:hover {
             color: #ffffff;
@@ -59,10 +79,10 @@
             width: 100%;
             max-width: 900px;
             background: #161b22;
-            border-radius: 12px;
+            border-radius: 14px;
             overflow: hidden;
             border: 1px solid #30363d;
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
         }
         .video-container {
             width: 100%;
@@ -83,10 +103,10 @@
             outline: none;
         }
         .controls-panel {
-            padding: 16px 20px;
+            padding: 18px 18px 20px;
             display: flex;
             flex-direction: column;
-            gap: 16px;
+            gap: 18px;
         }
         .file-info-bar {
             display: flex;
@@ -94,21 +114,23 @@
             justify-content: space-between;
             gap: 12px;
             flex-wrap: wrap;
-            font-size: 0.875rem;
+            font-size: 0.9rem;
             color: #8b949e;
             word-break: break-word;
         }
         .file-name {
             color: #f0f6fc;
-            font-weight: 600;
-            font-size: 1rem;
+            font-weight: 700;
+            font-size: 1.02rem;
             flex: 1 1 200px;
+            line-height: 1.35;
         }
         .stats-badge {
             background: #1f2937;
-            padding: 5px 12px;
+            padding: 6px 12px;
             border-radius: 999px;
-            font-size: 0.75rem;
+            font-size: 0.78rem;
+            font-weight: 600;
             color: #34d399;
             border: 1px solid #374151;
             display: inline-flex;
@@ -120,7 +142,7 @@
         .buttons-grid {
             display: flex;
             flex-direction: column;
-            gap: 10px;
+            gap: 14px;
         }
         .buttons-grid .action-button {
             width: 100%;
@@ -129,75 +151,58 @@
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            gap: 8px;
-            padding: 10px 16px;
-            font-size: 0.875rem;
-            font-weight: 600;
+            gap: 10px;
+            min-height: 58px;
+            padding: 17px 22px;
+            font-size: 1.12rem;
+            font-weight: 800;
+            letter-spacing: 0.01em;
             cursor: pointer;
             border: 1px solid transparent;
-            border-radius: 8px;
+            border-radius: 12px;
             text-decoration: none;
-            transition: all 0.2s ease;
+            transition: transform 0.15s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+        }
+        .action-button:active {
+            transform: scale(0.985);
         }
         .btn-primary {
-            background-color: #238636;
+            background: linear-gradient(135deg, #238636 0%, #2ea043 100%);
             color: #ffffff;
+            box-shadow: 0 6px 18px rgba(46, 160, 67, 0.35);
         }
         .btn-primary:hover {
-            background-color: #2ea043;
-        }
-        .btn-secondary {
-            background-color: #21262d;
-            color: #c9d1d9;
-            border-color: #30363d;
-        }
-        .btn-secondary:hover {
-            background-color: #30363d;
-            color: #ffffff;
+            background: linear-gradient(135deg, #2ea043 0%, #3fb950 100%);
+            box-shadow: 0 8px 22px rgba(46, 160, 67, 0.45);
         }
         .btn-telegram {
-            background-color: #229ED9;
+            background: linear-gradient(135deg, #0088cc 0%, #229ED9 100%);
             color: #ffffff;
+            box-shadow: 0 6px 18px rgba(34, 158, 217, 0.35);
         }
         .btn-telegram:hover {
-            background-color: #1a8cc2;
+            background: linear-gradient(135deg, #0077b5 0%, #1a8cc2 100%);
+            box-shadow: 0 8px 22px rgba(34, 158, 217, 0.45);
             color: #ffffff;
-        }
-        .toast {
-            position: fixed;
-            bottom: 24px;
-            background: #238636;
-            color: #ffffff;
-            padding: 10px 20px;
-            border-radius: 8px;
-            font-size: 0.875rem;
-            font-weight: 600;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-            opacity: 0;
-            transform: translateY(20px);
-            transition: all 0.3s ease;
-            pointer-events: none;
-            z-index: 100;
-        }
-        .toast.show {
-            opacity: 1;
-            transform: translateY(0);
         }
     </style>
 </head>
 <body>
 
+    <div class="brand-hero">
+        <div class="brand-name">SPYBOTZ</div>
+    </div>
+
     <div class="header">
         <div class="title">
             <span>🎬</span>
-            <span>TG Drive Media Player</span>
+            <span>Media Player</span>
         </div>
         <a href="/" class="back-link">← Back to Drive</a>
     </div>
 
     <div class="player-wrapper">
         <div class="video-container" id="player-mount">
-            <!-- Native video player loaded with fallback and Video.js support -->
             <video id="native-player" class="native-video" controls preload="auto" playsinline>
                 <source id="video-source" src="" type="video/mp4">
                 Your browser does not support HTML5 video streaming.
@@ -217,8 +222,8 @@
                 <a id="btn-download" href="#" class="action-button btn-primary" download>
                     📥 Direct Download
                 </a>
-                <a id="btn-tg-connect" href="https://t.me" target="_blank" rel="noopener noreferrer" class="action-button btn-telegram">
-                    ✈️ Telegram Connect
+                <a id="btn-tg-bot-download" href="https://t.me" target="_blank" rel="noopener noreferrer" class="action-button btn-telegram">
+                    ✈️ Telegram Bot Download
                 </a>
             </div>
         </div>
@@ -226,11 +231,24 @@
 
     <script src="https://vjs.zencdn.net/8.10.0/video.min.js"></script>
     <script>
+        let resolvedBotBaseUrl = '';
+        let resolvedFileId = '';
+
+        function updateTelegramBotButton() {
+            const tgBtn = document.getElementById('btn-tg-bot-download');
+            if (!tgBtn || !resolvedBotBaseUrl) return;
+            if (resolvedFileId && /^https:\/\/t\.me\/[A-Za-z0-9_]+$/.test(resolvedBotBaseUrl)) {
+                tgBtn.href = resolvedBotBaseUrl + '?start=file_' + encodeURIComponent(resolvedFileId);
+            } else {
+                tgBtn.href = resolvedBotBaseUrl;
+            }
+        }
+
         // Resolve Target Stream & Download URLs
         function resolveStreamUrls() {
             const currentUrl = new URL(window.location.href);
             const searchParams = currentUrl.searchParams;
-            
+
             let rawUrl = searchParams.get('url');
             let filePath = searchParams.get('path');
 
@@ -244,7 +262,6 @@
             }
 
             if (!rawUrl) {
-                // Check if hash has path
                 const hash = window.location.hash.replace('#', '');
                 if (hash) {
                     rawUrl = window.location.origin + '/file?path=' + encodeURIComponent(hash);
@@ -271,7 +288,6 @@
             videoSrc.src = streamUrl;
             nativeVideo.src = streamUrl;
 
-            // Guess MIME type
             const lowerUrl = streamUrl.toLowerCase();
             if (lowerUrl.includes('.webm')) {
                 videoSrc.type = 'video/webm';
@@ -281,31 +297,30 @@
                 videoSrc.type = 'video/mp4';
             }
 
-            // Extract filename from URL
             try {
                 const u = new URL(streamUrl, window.location.origin);
                 const pathParam = u.searchParams.get('path') || '';
                 const parts = pathParam.split('/');
                 const guessedName = parts[parts.length - 1] || 'Media Stream';
                 document.getElementById('file-title').innerText = decodeURIComponent(guessedName);
-                document.title = decodeURIComponent(guessedName) + " - TG Drive Player";
+                document.title = decodeURIComponent(guessedName) + " - SPYBOTZ";
             } catch(e) {}
 
             // Setup Direct Download button
             document.getElementById('btn-download').href = downloadUrl;
 
-            // Setup Telegram Connect link
+            // Fetch bot URL for Telegram Bot Download deep-link
             fetch('/api/telegramInfo')
                 .then(res => res.json())
                 .then(data => {
-                    const tgBtn = document.getElementById('btn-tg-connect');
-                    if (tgBtn && data && data.bot_url) {
-                        tgBtn.href = data.bot_url;
+                    if (data && data.bot_url) {
+                        resolvedBotBaseUrl = data.bot_url;
+                        updateTelegramBotButton();
                     }
                 })
                 .catch(() => {});
 
-            // Fetch live view count for this file
+            // Fetch live view count & file ID for Telegram Bot Download deep-link
             try {
                 const u = new URL(streamUrl, window.location.origin);
                 const pathParam = u.searchParams.get('path');
@@ -314,9 +329,13 @@
                         .then(res => res.json())
                         .then(data => {
                             if (data && data.file) {
+                                if (data.file.id) {
+                                    resolvedFileId = String(data.file.id);
+                                    updateTelegramBotButton();
+                                }
                                 if (data.file.name) {
                                     document.getElementById('file-title').innerText = data.file.name;
-                                    document.title = data.file.name + " - TG Drive Player";
+                                    document.title = data.file.name + " - SPYBOTZ";
                                 }
                                 const views = data.file.views || 1;
                                 const dls = data.file.downloads || 0;
@@ -329,12 +348,10 @@
                 }
             } catch(e) {}
 
-            // Load media
             nativeVideo.load();
         } else {
             document.getElementById('file-title').innerText = 'No media URL provided. Pass ?path=/folder/file or ?url=...';
         }
-
     </script>
 </body>
 </html>
