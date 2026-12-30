@@ -160,7 +160,8 @@ async def media_streamer(channel: int, message_id: int, file_name: str, request,
         "Content-Length": str(req_length),
         "Content-Disposition": f'{disposition}; filename="{ascii_clean_name}"; filename*=UTF-8\'\'{encoded_utf8_name}',
         "Accept-Ranges": "bytes",
-        "Cache-Control": "max-age=180, public",
+        "Cache-Control": "public, max-age=3600",
+        "X-Accel-Buffering": "no",
     }
 
     # RFC compliant: ONLY send Content-Range on 206 Partial Content

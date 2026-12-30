@@ -10,10 +10,18 @@ from utils.logger import Logger
 
 logger = Logger(__name__)
 
-# Concurrency & Chunking tuning
-CONCURRENT_FETCHES = 3   # Sliding window concurrent chunk fetches
-PREFETCH_QUEUE_SIZE = 6  # Buffer size in chunks
-MAX_CLIENT_FETCHES = 4   # Max parallel calls per Telegram client
+import os
+
+# Concurrency & Chunking tuning (configurable via env vars with safe caps)
+def _bounded_int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.getenv(name, str(default)).strip() or default)))
+    except Exception:
+        return default
+
+CONCURRENT_FETCHES = _bounded_int_env("STREAM_CONCURRENT_FETCHES", 8, 2, 16)   # Sliding window concurrent chunk fetches
+PREFETCH_QUEUE_SIZE = _bounded_int_env("STREAM_PREFETCH_QUEUE", 16, 4, 32)    # Buffer size in 1 MiB chunks
+MAX_CLIENT_FETCHES = _bounded_int_env("STREAM_MAX_CLIENT_FETCHES", 12, 4, 24) # Max parallel calls per Telegram client
 
 _CLIENT_SEMAPHORES: Dict[object, asyncio.Semaphore] = {}
 _CLIENT_SESSION_LOCKS: Dict[object, asyncio.Lock] = {}

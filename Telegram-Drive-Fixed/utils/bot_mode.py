@@ -158,6 +158,7 @@ _BATCH_LOCK = asyncio.Lock()
 _POST_CHANNEL_LOCK = asyncio.Lock()
 _COPY_SEMAPHORE = asyncio.Semaphore(4)
 _DEBOUNCE_SAVE_TASK = None
+_AUTO_DELETE_TASKS = set()
 _BROADCAST_RUNNING = False
 _INDEX_STATE = {
     "running": False,
@@ -212,6 +213,35 @@ def get_base_url() -> str:
 
 def is_admin(user_id: int) -> bool:
     return admin_manager.is_admin(user_id)
+
+
+def _tg_caption_len(text: str) -> int:
+    """Returns caption length in UTF-16 code units (matching Telegram's 1024-unit caption limit)."""
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def _schedule_auto_delete(messages: list, delay_seconds: int) -> None:
+    """Deletes delivered bot file(s) and notice message(s) after delay_seconds in the background."""
+    if delay_seconds <= 0:
+        return
+    valid_msgs = [m for m in (messages or []) if m is not None]
+    if not valid_msgs:
+        return
+
+    async def _delete_later():
+        try:
+            await asyncio.sleep(delay_seconds)
+            for m in valid_msgs:
+                try:
+                    await _run_with_floodwait(lambda msg=m: msg.delete())
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    task = asyncio.create_task(_delete_later())
+    _AUTO_DELETE_TASKS.add(task)
+    task.add_done_callback(_AUTO_DELETE_TASKS.discard)
 
 async def safe_reply_text(message: Message, text: str, reply_markup=None, parse_mode=None) -> Message:
     """Safely replies without crashing on Pyrogram link preview parameter differences"""
@@ -441,7 +471,7 @@ async def _post_to_channels(
                         if parse_mode is not None:
                             photo_kwargs["parse_mode"] = parse_mode
                             header_kwargs["parse_mode"] = parse_mode
-                        if len(full_caption) <= 1024:
+                        if _tg_caption_len(full_caption) <= 1024:
                             await _run_with_floodwait(
                                 lambda c=ch: main_bot.send_photo(
                                     chat_id=c,
@@ -512,13 +542,30 @@ async def start_handler(client: Client, message: Message):
             await safe_reply_text(message, "❌ File is unavailable.")
             return
         try:
-            await _run_with_floodwait(
+            sent_file = await _run_with_floodwait(
                 lambda: client.copy_message(
                     chat_id=message.chat.id,
                     from_chat_id=file_chat_id,
                     message_id=file_msg_id,
                 )
             )
+            auto_del_sec = int(getattr(config, "AUTO_DELETE_SECONDS", 600) or 0)
+            if auto_del_sec > 0:
+                mins_text = f"{auto_del_sec // 60} minute(s)" if auto_del_sec >= 60 and auto_del_sec % 60 == 0 else f"{auto_del_sec} second(s)"
+                notice_text = (
+                    f"⚠️ <b>Important Notice</b>\n\n"
+                    f"⏳ Ye file <b>{mins_text}</b> baad automatically delete ho jayegi.\n"
+                    f"📩 Kripya is file ko apne <b>Saved Messages</b> ya kisi personal chat me <b>Forward</b> kar lein!"
+                )
+                notice_msg = None
+                try:
+                    notice_msg = await safe_reply_text(sent_file, notice_text, parse_mode=ParseMode.HTML)
+                except Exception:
+                    try:
+                        notice_msg = await _send_text_to_chat(message.chat.id, notice_text, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+                _schedule_auto_delete([sent_file, notice_msg], auto_del_sec)
             try:
                 target_file.record_access(client_ip=f"tg:{user_id}", user_agent="TelegramBot", is_download=True)
                 drive.isUpdated = True
@@ -1385,7 +1432,7 @@ async def _flush_movie_batch(batch_key: tuple):
         if not is_channel_source:
             if poster:
                 try:
-                    if len(full_caption) <= 1024:
+                    if _tg_caption_len(full_caption) <= 1024:
                         await _run_with_floodwait(
                             lambda: anchor_msg.reply_photo(
                                 photo=poster,
@@ -1414,7 +1461,7 @@ async def _flush_movie_batch(batch_key: tuple):
             # Store channel auto-add: never clutter STORAGE_CHANNEL; send a copy privately to primary admin
             try:
                 if poster:
-                    if len(full_caption) <= 1024:
+                    if _tg_caption_len(full_caption) <= 1024:
                         await _run_with_floodwait(
                             lambda: main_bot.send_photo(
                                 chat_id=notify_admin_id,

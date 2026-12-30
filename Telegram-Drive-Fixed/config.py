@@ -139,3 +139,9 @@ try:
 except ValueError:
     INDEX_SAVE_INTERVAL = 1000
 
+# Auto-delete timer (seconds) for files sent to members via Telegram Bot Download (/start file_<id>)
+# Default: 600 seconds (10 minutes). Set to 0 to disable auto-deletion.
+try:
+    AUTO_DELETE_SECONDS = max(0, min(86400, int(_clean_env("AUTO_DELETE_SECONDS", "600"))))
+except ValueError:
+    AUTO_DELETE_SECONDS = 600

@@ -185,6 +185,83 @@
             box-shadow: 0 8px 22px rgba(34, 158, 217, 0.45);
             color: #ffffff;
         }
+        .site-footer {
+            width: 100%;
+            max-width: 900px;
+            margin-top: 22px;
+            padding: 12px 10px 4px;
+            text-align: center;
+            color: #8b949e;
+            font-size: 0.78rem;
+            line-height: 1.7;
+        }
+        .footer-links {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 16px;
+            flex-wrap: wrap;
+            margin-bottom: 4px;
+        }
+        .footer-link {
+            color: #9ca3af;
+            text-decoration: none;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            cursor: pointer;
+            background: none;
+            border: none;
+            font-family: inherit;
+            font-size: 0.78rem;
+            padding: 2px 4px;
+        }
+        .footer-link:hover {
+            color: #58a6ff;
+            text-decoration: underline;
+        }
+        .footer-copy {
+            color: #6e7681;
+            font-weight: 500;
+        }
+        .legal-modal {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.72);
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            z-index: 200;
+        }
+        .legal-modal.open {
+            display: flex;
+        }
+        .legal-card {
+            width: 100%;
+            max-width: 480px;
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 12px;
+            padding: 20px;
+            color: #c9d1d9;
+            font-size: 0.88rem;
+            line-height: 1.6;
+        }
+        .legal-card h3 {
+            color: #f0f6fc;
+            font-size: 1rem;
+            margin-bottom: 10px;
+        }
+        .legal-close {
+            margin-top: 14px;
+            padding: 8px 16px;
+            border-radius: 8px;
+            border: 1px solid #30363d;
+            background: #21262d;
+            color: #f0f6fc;
+            font-weight: 600;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
@@ -226,6 +303,22 @@
                     ✈️ Telegram Bot Download
                 </a>
             </div>
+        </div>
+    </div>
+
+    <footer class="site-footer">
+        <div class="footer-links">
+            <button type="button" class="footer-link" onclick="openLegal('privacy')">PRIVACY POLICY</button>
+            <button type="button" class="footer-link" onclick="openLegal('terms')">TERMS OF USE</button>
+        </div>
+        <div class="footer-copy">Copyright© SPYBOTZ 2026</div>
+    </footer>
+
+    <div id="legal-modal" class="legal-modal" onclick="if(event.target===this)closeLegal()">
+        <div class="legal-card">
+            <h3 id="legal-title"></h3>
+            <p id="legal-body"></p>
+            <button type="button" class="legal-close" onclick="closeLegal()">Close</button>
         </div>
     </div>
 
@@ -351,6 +444,24 @@
             nativeVideo.load();
         } else {
             document.getElementById('file-title').innerText = 'No media URL provided. Pass ?path=/folder/file or ?url=...';
+        }
+
+        function openLegal(type) {
+            const modal = document.getElementById('legal-modal');
+            const titleEl = document.getElementById('legal-title');
+            const bodyEl = document.getElementById('legal-body');
+            if (type === 'privacy') {
+                titleEl.innerText = 'Privacy Policy';
+                bodyEl.innerText = 'SPYBOTZ does not sell or share personal information. Basic view and download counts are tracked anonymously to keep the service running smoothly.';
+            } else {
+                titleEl.innerText = 'Terms of Use';
+                bodyEl.innerText = 'Use this media player responsibly and in compliance with applicable laws. Files delivered via Telegram Bot may be automatically deleted after 10 minutes.';
+            }
+            modal.classList.add('open');
+        }
+
+        function closeLegal() {
+            document.getElementById('legal-modal').classList.remove('open');
         }
     </script>
 </body>
