@@ -1,5 +1,6 @@
 from dotenv import load_dotenv
 import os
+import re
 
 # Load environment variables from the .env file, if present
 load_dotenv()
@@ -146,6 +147,23 @@ try:
 except ValueError:
     AUTO_DELETE_SECONDS = 600
 
+
+def _parse_year_filter(raw: str) -> set:
+    """Parses comma/space-separated 4-digit years like '2026' or '2025, 2026'. Empty set = allow all years."""
+    years = set()
+    clean = str(raw or "").strip()
+    if clean.lower() in ("", "all", "off", "none", "clear", "empty"):
+        return years
+    for tok in re.split(r"[\s,;/]+", clean):
+        if len(tok) == 4 and tok.isdigit() and tok.startswith(("19", "20")):
+            years.add(tok)
+    return years
+
+
+# Optional year filter for /index, store channel auto-add, and uploads (e.g. "2026" or "2025,2026")
+INDEX_YEAR_FILTER = ",".join(sorted(_parse_year_filter(_clean_env("INDEX_YEAR_FILTER", ""))))
+ALLOWED_INDEX_YEARS = _parse_year_filter(INDEX_YEAR_FILTER)
+
 # Live runtime setting support (configurable from Telegram bot via /settings, /set, /unset)
 SECRET_SETTING_KEYS = ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD")
 EDITABLE_SETTING_KEYS = (
@@ -160,6 +178,7 @@ EDITABLE_SETTING_KEYS = (
     "POST_CHANNEL",
     "COMMENT_CHANNEL",
     "EXTRA_STORE_CHANNELS",
+    "INDEX_YEAR_FILTER",
     "AUTO_DELETE_SECONDS",
     "INITIAL_FILE_VIEWS",
     "INDEX_BATCH_SIZE",
@@ -182,6 +201,7 @@ _ENV_DEFAULTS = {
     "POST_CHANNEL": _clean_env("POST_CHANNEL", ""),
     "COMMENT_CHANNEL": _clean_env("COMMENT_CHANNEL", ""),
     "EXTRA_STORE_CHANNELS": _clean_env("EXTRA_STORE_CHANNELS", _clean_env("STORAGE_CHANNELS", "")),
+    "INDEX_YEAR_FILTER": INDEX_YEAR_FILTER,
     "AUTO_DELETE_SECONDS": str(AUTO_DELETE_SECONDS),
     "INITIAL_FILE_VIEWS": str(INITIAL_FILE_VIEWS),
     "INDEX_BATCH_SIZE": str(INDEX_BATCH_SIZE),
@@ -199,6 +219,7 @@ def apply_runtime_setting(key: str, raw_value: str) -> tuple[bool, str]:
     global IMDB_API_KEY, ENABLE_IMDB, HOW_TO_DOWNLOAD_URL, MOVIE_BATCH_WAIT
     global POST_CHANNELS, COMMENT_CHANNEL, STORAGE_CHANNELS, AUTO_DELETE_SECONDS
     global INITIAL_FILE_VIEWS, INDEX_BATCH_SIZE, INDEX_SAVE_INTERVAL, ADMIN_PASSWORD
+    global INDEX_YEAR_FILTER, ALLOWED_INDEX_YEARS
 
     k = str(key or "").upper().strip()
     if k not in EDITABLE_SETTING_KEYS:
@@ -262,6 +283,13 @@ def apply_runtime_setting(key: str, raw_value: str) -> tuple[bool, str]:
                 combined.append(ch)
         STORAGE_CHANNELS = combined
         return True, v
+    if k == "INDEX_YEAR_FILTER":
+        parsed = _parse_year_filter(v)
+        if v and not parsed:
+            return False, "Enter 4-digit year(s) like `2026` or `2025,2026` (or `off` / `all`)."
+        ALLOWED_INDEX_YEARS = parsed
+        INDEX_YEAR_FILTER = ",".join(sorted(parsed))
+        return True, INDEX_YEAR_FILTER
     if k == "AUTO_DELETE_SECONDS":
         try:
             n = max(0, min(86400, int(v)))

@@ -123,6 +123,7 @@ class NewDriveData:
         self.posted_msg_keys = set()
         self.posted_unique_ids = set()
         self.posted_file_sigs = set()
+        self.posted_movie_keys = set()
         self.runtime_settings = {}
         self.isUpdated = False
         self._used_ids_set = set(used_ids) if used_ids else set()
@@ -147,7 +148,7 @@ class NewDriveData:
             self.bot_users = set()
         elif not isinstance(self.bot_users, set):
             self.bot_users = set(self.bot_users)
-        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
+        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs", "posted_movie_keys"):
             val = getattr(self, attr, None)
             if val is None:
                 setattr(self, attr, set())
@@ -357,12 +358,30 @@ class NewDriveData:
         return None, None
 
     def _ensure_posted_sets(self):
-        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs"):
+        for attr in ("posted_msg_keys", "posted_unique_ids", "posted_file_sigs", "posted_movie_keys"):
             val = getattr(self, attr, None)
             if val is None:
                 setattr(self, attr, set())
             elif not isinstance(val, set):
                 setattr(self, attr, set(val))
+
+    def is_movie_key_posted(self, movie_key: str) -> bool:
+        """Returns True if a movie post with this IMDb ID / title|year was already sent."""
+        mk = str(movie_key or "").strip().lower()
+        if not mk:
+            return False
+        self._ensure_posted_sets()
+        return mk in self.posted_movie_keys
+
+    def mark_movie_key_posted(self, movie_key: str) -> None:
+        mk = str(movie_key or "").strip().lower()
+        if not mk:
+            return
+        self._ensure_posted_sets()
+        if mk not in self.posted_movie_keys:
+            self.posted_movie_keys.add(mk)
+            self.isUpdated = True
+            self._dirty_on_disk = True
 
     def is_file_posted(
         self,
@@ -694,6 +713,7 @@ class NewDriveData:
         self.posted_msg_keys.clear()
         self.posted_unique_ids.clear()
         self.posted_file_sigs.clear()
+        self.posted_movie_keys.clear()
         self.isUpdated = True
         self._dirty_on_disk = True
         self.save()

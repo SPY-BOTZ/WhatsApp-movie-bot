@@ -64,6 +64,8 @@ try:
         clean_movie_title,
         get_batch_match_key,
         extract_media_details,
+        matches_year_filter,
+        infer_movie_resolution,
         format_movie_batch_caption,
         format_movie_batch_caption_html,
     )
@@ -86,6 +88,31 @@ except ImportError:
 
     def extract_media_details(file_name: str, imdb_info=None):
         return {"resolution": "HD", "resolution_order": 9999, "source_quality": "HDRip", "audio": "Original", "episode": "", "episode_order": 0}
+
+    def matches_year_filter(file_name: str, caption: str = "", allowed_years=None) -> bool:
+        if not allowed_years:
+            return True
+        hay = f"{file_name or ''} {caption or ''}"
+        return any(str(y) in hay for y in allowed_years)
+
+    def infer_movie_resolution(current_res: str, file_size: int = 0, video_height: int = 0) -> tuple[str, int]:
+        res = str(current_res or "").strip()
+        if res and res.upper() != "HD":
+            return res, {"360p": 360, "480p": 480, "720p": 720, "1080p": 1080, "2160p": 2160}.get(res, 999)
+        if (video_height or 0) >= 900:
+            return "1080p", 1080
+        if (video_height or 0) >= 600:
+            return "720p", 720
+        if (video_height or 0) >= 360:
+            return "480p", 480
+        if (file_size or 0) > 0:
+            mb = file_size / (1024 * 1024)
+            if mb >= 1800:
+                return "1080p", 1080
+            if mb >= 750:
+                return "720p", 720
+            return "480p", 480
+        return "HD", 999
 
     def format_movie_batch_caption(title, release_date, quality, audio, entries, how_to_download_url="", rating="", imdb_url="", comment_url="", shorten_link_type="stream", include_header=True, include_links=True):
         lines = [f"👷 **Name:** {title}"]
@@ -120,41 +147,42 @@ except ImportError:
     def format_imdb_caption(info, dl_url, stream_url=None, folder_url=None, file_size="", file_name=""):
         return f"📄 `{file_name}`\n💾 Size: `{file_size}`\n⚡ Download: {dl_url}"
 
-START_CMD = """🚀 **Welcome to TG Drive's Bot Mode**
+START_CMD = """🚀 **Welcome to SPYBOTZ / TG Drive Bot Mode**
 
-You can use this bot to upload/index files directly to your TG Drive website and instantly get **Multi-Quality Movie Posts** with **Play + Download Page**, **File Size (MB/GB)**, **IMDb Poster**, and **Channel Auto-Post**!
+All commands (A to Z) are listed below:
 
-🗄 **Drive, Delete & Stats Commands:**
-• /set_folder - Set the folder where new files will be uploaded/indexed
-• /current_folder - View the current active upload folder
-• /find `<name>` - Search files and see their Delete ID
-• /delete `<id / path / name>` - Delete a single file from Drive
-• /deleteall - Delete ALL files from Drive (requires `CONFIRM`)
-• /stats (or /views) - View total members, files, views, downloads & analytics
-• /broadcast - Send/copy a message to ALL bot members (reply or `/broadcast <text>`)
+**A – C:**
+• /addadmin `<user_id>` — Add a new bot admin (or reply to user)
+• /admins — List all Primary Owners & bot admins
+• /broadcast `<text>` (alias: /bcast) — Send/copy message to all bot members
+• /current_folder — Show active upload/index folder
 
-⚙️ **Live Settings (No Koyeb Redeploy Needed):**
-• /settings (or /config) - View all bot & Koyeb environment settings
-• /set `<KEY> <VALUE>` - Update any setting live (saved permanently)
-• /unset `<KEY>` - Reset a setting back to Koyeb env default
+**D – H:**
+• /deladmin `<user_id>` (alias: /removeadmin) — Remove a bot admin
+• /delete `<id / path / name>` — Delete a single file from Drive
+• /deleteall `CONFIRM` — Delete ALL files from Drive
+• /find `<name>` — Search files and get their Delete ID
+• /help — Show this full A-to-Z command list
 
-📦 **Bulk Indexing (100,000+ Files • Zero Duplicates):**
-• /index `<start_id> <end_id>` - Index files from your primary Storage Channel
-• /index `all <start_id> <end_id>` - Index across ALL configured `STORAGE_CHANNEL`s
-• /index `<@channel or -100id> <start_id> <end_id>` - Index/copy from another channel
-• /index_status - Check live bulk indexing progress
-• /index_stop - Safely stop & save current indexing job
+**I – S:**
+• /imdb `<movie name>` — Search IMDb poster, rating & info
+• /index `<start_id> <end_id>` — Zero-copy bulk index primary Storage Channel
+• /index `all <start_id> <end_id>` — Bulk index ALL Storage Channels
+• /index `<@ch or -100id> <start> <end>` — Copy & index another channel
+• /index_status — Check live bulk index progress, duplicates & year skips
+• /index_stop — Safely stop & save running bulk index
+• /set `<KEY> <VALUE>` — Change any Koyeb env setting live (saved permanently)
+• /set_folder — Choose target folder for new uploads/indexing
+• /settings (alias: /config) — View all live bot & Koyeb settings
+• /shortener `[url]` — Check shortener status or test shortening a URL
+• /start — Welcome screen, full command list & Web Drive link
+• /stats (alias: /views) — Total members, files, views, downloads & logs
 
-🔗 **Shortener, Auto-Post & Movie Features:**
-• Posts keep ONLY **🍿 480p • 🍿 720p • 🍿 1080p** (one best file per quality!)
-• Auto-posts automatically to your configured `POST_CHANNEL`
-• /shortener - Check shortener, store channels, auto-post & bulk index settings
-• /imdb `<movie name>` - Search IMDb details manually anytime
+**U – Y:**
+• /unset `<KEY>` (alias: /reset) — Reset a setting back to Koyeb env default
+• /year `[2026 | 2025,2026 | off]` — Filter which year(s) get indexed/added
 
-👥 **Admin Management Commands:**
-• /addadmin `<user_id>` - Add a new admin (or reply to a user with /addadmin)
-• /deladmin `<user_id>` - Remove an admin (or reply to a user with /deladmin)
-• /admins - List all current bot admins & primary owners
+✨ *Auto Features:* Tight `🍿 480p / 720p / 1080p` single-best-per-quality posts, zero duplicate movie posts, Store Channel auto-add, 10-min auto-delete on bot deliveries.
 """
 
 SET_FOLDER_PATH_CACHE = {}  # Cache to store folder paths for callback selection
@@ -164,6 +192,7 @@ _IN_FLIGHT_FILES = set()  # active unique_id/sig/msg keys to prevent private+cha
 _IN_FLIGHT_LOCK = asyncio.Lock()
 _BATCH_LOCK = asyncio.Lock()
 _POST_CHANNEL_LOCK = asyncio.Lock()
+_MOVIE_POST_LOCK = asyncio.Lock()
 _COPY_SEMAPHORE = asyncio.Semaphore(4)
 _DEBOUNCE_SAVE_TASK = None
 _AUTO_DELETE_TASKS = set()
@@ -178,6 +207,7 @@ _INDEX_STATE = {
     "processed": 0,
     "indexed": 0,
     "skipped_dup": 0,
+    "skipped_year": 0,
     "skipped_empty": 0,
     "failed": 0,
     "started_at": 0.0,
@@ -1274,8 +1304,13 @@ async def _flush_movie_batch(batch_key: tuple):
         # Parse resolution, episode, quality, audio for each uploaded file
         for item in items:
             details = extract_media_details(item["file_name"], imdb_info)
-            item["resolution"] = details["resolution"]
-            item["resolution_order"] = details["resolution_order"]
+            res_label, res_order = infer_movie_resolution(
+                details["resolution"],
+                item.get("file_size", 0),
+                item.get("video_height", 0),
+            )
+            item["resolution"] = res_label
+            item["resolution_order"] = res_order
             item["source_quality"] = details["source_quality"]
             item["audio"] = details["audio"]
             item["episode"] = details.get("episode", "")
@@ -1381,6 +1416,18 @@ async def _flush_movie_batch(batch_key: tuple):
             release_date = parsed_year or ""
             rating = ""
 
+        # Compute stable movie-level duplicate key (IMDb ID preferred, else title|year)
+        movie_key = ""
+        if not is_episode_batch:
+            raw_imdb_id = (imdb_info.get("imdb_id") or "").strip().lower() if imdb_info else ""
+            if raw_imdb_id:
+                movie_key = f"imdb:{raw_imdb_id}"
+            elif clean_title:
+                yk = (imdb_info.get("year") if imdb_info else "") or parsed_year or ""
+                if str(yk).upper() == "N/A":
+                    yk = ""
+                movie_key = f"title:{clean_title.lower().strip()}|{str(yk).strip()}"
+
         # Aggregate unique source quality & audio values across all uploaded files
         qualities = []
         audios = []
@@ -1458,85 +1505,98 @@ async def _flush_movie_batch(batch_key: tuple):
 
         sent_photo = False
         sent_to_bot = False
-        if not is_channel_source:
-            if poster:
-                try:
-                    if _tg_caption_len(full_caption) <= 1024:
-                        await _run_with_floodwait(
-                            lambda: anchor_msg.reply_photo(
-                                photo=poster,
-                                caption=full_caption,
-                                parse_mode=ParseMode.HTML,
-                            )
-                        )
-                    else:
-                        await _run_with_floodwait(
-                            lambda: anchor_msg.reply_photo(
-                                photo=poster,
-                                caption=header_caption[:1024],
-                                parse_mode=ParseMode.HTML,
-                            )
-                        )
-                        await safe_reply_text(anchor_msg, links_text, parse_mode=ParseMode.HTML)
-                    sent_photo = True
-                    sent_to_bot = True
-                except Exception as e:
-                    logger.warning(f"Could not reply with movie poster photo: {e}")
+        posted_count, failed_channels = 0, []
+        async with _MOVIE_POST_LOCK:
+            if not is_episode_batch and movie_key and drive.is_movie_key_posted(movie_key):
+                logger.info(f"Skipped duplicate movie post for movie_key={movie_key}")
+                if status_msg is not None:
+                    try:
+                        await safe_edit_text(status_msg, "⏭️ Movie already posted — skipped duplicate.")
+                    except Exception:
+                        pass
+                return
 
-            if not sent_photo and status_msg is not None:
-                await safe_edit_text(status_msg, full_caption, parse_mode=ParseMode.HTML)
-                sent_to_bot = True
-        elif notify_admin_id:
-            # Store channel auto-add: never clutter STORAGE_CHANNEL; send a copy privately to primary admin
-            try:
+            if not is_channel_source:
                 if poster:
-                    if _tg_caption_len(full_caption) <= 1024:
-                        await _run_with_floodwait(
-                            lambda: main_bot.send_photo(
-                                chat_id=notify_admin_id,
-                                photo=poster,
-                                caption=full_caption,
-                                parse_mode=ParseMode.HTML,
+                    try:
+                        if _tg_caption_len(full_caption) <= 1024:
+                            await _run_with_floodwait(
+                                lambda: anchor_msg.reply_photo(
+                                    photo=poster,
+                                    caption=full_caption,
+                                    parse_mode=ParseMode.HTML,
+                                )
                             )
-                        )
+                        else:
+                            await _run_with_floodwait(
+                                lambda: anchor_msg.reply_photo(
+                                    photo=poster,
+                                    caption=header_caption[:1024],
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            )
+                            await safe_reply_text(anchor_msg, links_text, parse_mode=ParseMode.HTML)
+                        sent_photo = True
+                        sent_to_bot = True
+                    except Exception as e:
+                        logger.warning(f"Could not reply with movie poster photo: {e}")
+
+                if not sent_photo and status_msg is not None:
+                    await safe_edit_text(status_msg, full_caption, parse_mode=ParseMode.HTML)
+                    sent_to_bot = True
+            elif notify_admin_id:
+                # Store channel auto-add: never clutter STORAGE_CHANNEL; send a copy privately to primary admin
+                try:
+                    if poster:
+                        if _tg_caption_len(full_caption) <= 1024:
+                            await _run_with_floodwait(
+                                lambda: main_bot.send_photo(
+                                    chat_id=notify_admin_id,
+                                    photo=poster,
+                                    caption=full_caption,
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            )
+                        else:
+                            await _run_with_floodwait(
+                                lambda: main_bot.send_photo(
+                                    chat_id=notify_admin_id,
+                                    photo=poster,
+                                    caption=header_caption[:1024],
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            )
+                            await _send_text_to_chat(notify_admin_id, links_text, parse_mode=ParseMode.HTML)
+                        sent_photo = True
                     else:
-                        await _run_with_floodwait(
-                            lambda: main_bot.send_photo(
-                                chat_id=notify_admin_id,
-                                photo=poster,
-                                caption=header_caption[:1024],
-                                parse_mode=ParseMode.HTML,
-                            )
-                        )
-                        await _send_text_to_chat(notify_admin_id, links_text, parse_mode=ParseMode.HTML)
-                    sent_photo = True
-                else:
-                    await _send_text_to_chat(notify_admin_id, full_caption, parse_mode=ParseMode.HTML)
-                sent_to_bot = True
-            except Exception as notify_err:
-                logger.warning(f"Could not send store-channel post copy to admin {notify_admin_id}: {notify_err}")
+                        await _send_text_to_chat(notify_admin_id, full_caption, parse_mode=ParseMode.HTML)
+                    sent_to_bot = True
+                except Exception as notify_err:
+                    logger.warning(f"Could not send store-channel post copy to admin {notify_admin_id}: {notify_err}")
 
-        # Auto-post to configured Telegram channel(s) using the SAME reliable poster & ALL qualities together
-        posted_count, failed_channels = await _post_to_channels(
-            poster=poster or None,
-            full_caption=full_caption,
-            header_caption=header_caption,
-            links_text=links_text,
-            reply_markup=None,
-            parse_mode=ParseMode.HTML,
-        )
+            # Auto-post to configured Telegram channel(s) using the SAME reliable poster & ALL qualities together
+            posted_count, failed_channels = await _post_to_channels(
+                poster=poster or None,
+                full_caption=full_caption,
+                header_caption=header_caption,
+                links_text=links_text,
+                reply_markup=None,
+                parse_mode=ParseMode.HTML,
+            )
 
-        # Persist posted fingerprints (including skipped duplicate qualities from this batch) so nothing re-posts
-        if sent_to_bot or posted_count > 0:
-            for it in raw_items:
-                drive.mark_file_posted(
-                    msg_id=it.get("msg_id"),
-                    chat_id=it.get("chat_id"),
-                    unique_id=it.get("unique_id"),
-                    name=it.get("file_name"),
-                    size=it.get("file_size"),
-                )
-            _schedule_debounced_save(delay=2.0)
+            # Persist posted fingerprints & movie-level key so the same movie never posts twice
+            if sent_to_bot or posted_count > 0:
+                if not is_episode_batch and movie_key:
+                    drive.mark_movie_key_posted(movie_key)
+                for it in raw_items:
+                    drive.mark_file_posted(
+                        msg_id=it.get("msg_id"),
+                        chat_id=it.get("chat_id"),
+                        unique_id=it.get("unique_id"),
+                        name=it.get("file_name"),
+                        size=it.get("file_size"),
+                    )
+                _schedule_debounced_save(delay=2.0)
 
         # Build concise admin-only diagnostics (never added to the channel post)
         diag_notes = []
@@ -1610,15 +1670,18 @@ async def index_status_handler(client: Client, message: Message):
     eta = _format_eta(remaining / speed) if st["running"] and speed > 0 else "N/A"
     pct = (st["processed"] / st["total"] * 100) if st["total"] > 0 else 0.0
 
+    year_lbl = getattr(config, "INDEX_YEAR_FILTER", "") or "All years"
     text = (
         "📦 **Bulk Index Status**\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"• **State:** `{st['status']}`\n"
         f"• **Source Chat:** `{st['source_chat'] or 'None'}` ({'Direct Zero-Copy' if st['same_channel'] else 'Copy + Index'})\n"
+        f"• **Year Filter:** `{year_lbl}`\n"
         f"• **Range:** `{st['start_id']} → {st['end_id']}`\n"
         f"• **Progress:** `{st['processed']:,} / {st['total']:,}` (`{pct:.1f}%`)\n"
         f"• **Newly Indexed:** `{st['indexed']:,}`\n"
         f"• **Skipped (Duplicate):** `{st['skipped_dup']:,}`\n"
+        f"• **Skipped (Year Filter):** `{st.get('skipped_year', 0):,}`\n"
         f"• **Skipped (Empty/Non-Media):** `{st['skipped_empty']:,}`\n"
         f"• **Failed:** `{st['failed']:,}`\n"
         f"• **Speed:** `{speed:.1f} msg/s` | **ETA:** `{eta}`\n\n"
@@ -1669,6 +1732,7 @@ async def _run_bulk_index(
         "processed": 0,
         "indexed": 0,
         "skipped_dup": 0,
+        "skipped_year": 0,
         "skipped_empty": 0,
         "failed": 0,
         "started_at": time.time(),
@@ -1693,15 +1757,18 @@ async def _run_bulk_index(
         pct = (proc / total * 100) if total > 0 else 100.0
         header = final_label or "⏳ **Bulk Indexing Running...**"
         mode_lbl = "Zero-Copy" if _INDEX_STATE["same_channel"] else "Copy + Index"
+        year_lbl = getattr(config, "INDEX_YEAR_FILTER", "") or "All years"
         text = (
             f"{header}\n"
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             f"• **Source:** `{_INDEX_STATE['source_chat']}` ({mode_lbl})\n"
             f"• **Folder:** `{target_folder_name}`\n"
+            f"• **Year Filter:** `{year_lbl}`\n"
             f"• **Range:** `{start_id:,} → {end_id:,}`\n"
             f"• **Progress:** `{proc:,} / {total:,}` (`{pct:.1f}%`)\n"
             f"• **Indexed:** `{_INDEX_STATE['indexed']:,}`\n"
             f"• **Duplicates Skipped:** `{_INDEX_STATE['skipped_dup']:,}`\n"
+            f"• **Year Filter Skipped:** `{_INDEX_STATE['skipped_year']:,}`\n"
             f"• **Empty/Non-Media:** `{_INDEX_STATE['skipped_empty']:,}`\n"
             f"• **Failed:** `{_INDEX_STATE['failed']:,}`\n"
             f"• **Speed:** `{speed:.1f} msg/s` | **ETA:** `{eta}`\n"
@@ -1761,6 +1828,12 @@ async def _run_bulk_index(
                         src_name = get_name(msg)
                         src_size = getattr(media, "file_size", 0) or 0
                         src_uid = getattr(media, "file_unique_id", None)
+
+                        # Year filter check (configured via /year or INDEX_YEAR_FILTER env)
+                        allowed_years = getattr(config, "ALLOWED_INDEX_YEARS", None)
+                        if allowed_years and not matches_year_filter(src_name, getattr(msg, "caption", "") or "", allowed_years):
+                            _INDEX_STATE["skipped_year"] += 1
+                            continue
 
                         # Strict duplicate check BEFORE copying or adding (catches msg_id, file_unique_id, and name+size!)
                         if drive.has_duplicate_file(
@@ -1835,7 +1908,8 @@ async def _run_bulk_index(
         await _update_progress(force=True, final_label=label)
         logger.info(
             f"Bulk index {_INDEX_STATE['status']}: indexed={_INDEX_STATE['indexed']}, "
-            f"dup={_INDEX_STATE['skipped_dup']}, empty={_INDEX_STATE['skipped_empty']}, failed={_INDEX_STATE['failed']}"
+            f"dup={_INDEX_STATE['skipped_dup']}, year_skip={_INDEX_STATE['skipped_year']}, "
+            f"empty={_INDEX_STATE['skipped_empty']}, failed={_INDEX_STATE['failed']}"
         )
     except Exception as fatal_err:
         logger.error(f"Bulk index fatal error: {fatal_err}")
@@ -1955,6 +2029,15 @@ async def file_handler(client: Client, message: Message):
             await safe_reply_text(message, "❌ Could not read media from message.")
             return
 
+        # Year filter check (configured via /year or INDEX_YEAR_FILTER env)
+        allowed_years = getattr(config, "ALLOWED_INDEX_YEARS", None)
+        if allowed_years and not matches_year_filter(src_name, getattr(message, "caption", "") or "", allowed_years):
+            await safe_reply_text(
+                message,
+                f"⏭️ **Skipped (Year Filter):** Only `{getattr(config, 'INDEX_YEAR_FILTER', '')}` files are allowed.\nUse `/year off` to allow all years."
+            )
+            return
+
         # Strict anti-duplicate: never add OR re-post a file that already exists
         existing_path = drive.find_duplicate_path(unique_id=src_uid, name=src_name, size=src_size)
         if existing_path or drive.is_file_posted(unique_id=src_uid, name=src_name, size=src_size):
@@ -2045,6 +2128,7 @@ async def file_handler(client: Client, message: Message):
                 "chat_id": config.STORAGE_CHANNEL,
                 "msg_id": copied_message.id,
                 "unique_id": unique_id,
+                "video_height": getattr(getattr(message, "video", None), "height", 0) or 0,
             }
 
             wait_sec = getattr(config, "MOVIE_BATCH_WAIT", 5)
@@ -2244,6 +2328,11 @@ async def store_channel_auto_handler(client: Client, message: Message):
     msg_id = message.id
 
     drive = ensure_drive_data()
+    # Year filter check (configured via /year or INDEX_YEAR_FILTER env)
+    allowed_years = getattr(config, "ALLOWED_INDEX_YEARS", None)
+    if allowed_years and not matches_year_filter(src_name, getattr(message, "caption", "") or "", allowed_years):
+        return
+
     # Skip duplicates silently (never re-add or re-post)
     if drive.has_duplicate_file(msg_id=msg_id, chat_id=chat_id, unique_id=src_uid, name=src_name, size=src_size):
         return
@@ -2316,6 +2405,7 @@ async def store_channel_auto_handler(client: Client, message: Message):
                 "chat_id": chat_id,
                 "msg_id": msg_id,
                 "unique_id": src_uid,
+                "video_height": getattr(getattr(message, "video", None), "height", 0) or 0,
             }
 
             async with _BATCH_LOCK:
@@ -2579,6 +2669,7 @@ async def settings_handler(client: Client, message: Message):
         "\n**How to update from bot (no redeploy needed):**\n"
         "`/set SHORTEN_LINK_TYPE stream`\n"
         "`/set POST_CHANNEL -1001234567890`\n"
+        "`/set INDEX_YEAR_FILTER 2026`\n"
         "`/set AUTO_DELETE_SECONDS 600`\n"
         "`/set HOW_TO_DOWNLOAD_URL off`\n"
         "Reset to Koyeb env: `/unset <KEY>`"
@@ -2645,6 +2736,48 @@ async def unset_setting_handler(client: Client, message: Message):
     secrets = getattr(config, "SECRET_SETTING_KEYS", ("SHORTENER_API", "IMDB_API_KEY", "ADMIN_PASSWORD"))
     shown = "***reset to env***" if key in secrets else (f"`{result}`" if result else "`(not set)`")
     await safe_reply_text(message, f"↩️ **`{key}` reset to Koyeb env default:** {shown}")
+
+
+@main_bot.on_message(filters.command("year") & filters.private)
+async def year_filter_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    current = getattr(config, "INDEX_YEAR_FILTER", "") or ""
+    if len(parts) < 2 or not parts[1].strip():
+        status_lbl = f"`{current}`" if current else "`All years (filter OFF)`"
+        await safe_reply_text(
+            message,
+            f"📅 **Active Year Filter:** {status_lbl}\n\n"
+            "**Usage:**\n"
+            "• `/year 2026` — Only add/index/post 2026 files\n"
+            "• `/year 2025,2026` — Allow multiple years\n"
+            "• `/year off` — Disable filter (allow all years)"
+        )
+        return
+
+    raw_arg = parts[1].strip()
+    ok, result = config.apply_runtime_setting("INDEX_YEAR_FILTER", raw_arg)
+    if not ok:
+        await safe_reply_text(message, f"❌ {result}")
+        return
+
+    drive = ensure_drive_data()
+    drive.set_runtime_setting("INDEX_YEAR_FILTER", result)
+    if result:
+        await safe_reply_text(
+            message,
+            f"✅ **Year Filter Updated:** Only `{result}` files will be added, indexed & auto-posted!\n"
+            "All other years will be skipped. Turn off anytime with `/year off`."
+        )
+    else:
+        await safe_reply_text(
+            message,
+            "✅ **Year Filter Turned OFF:** All years are now allowed for indexing, store auto-add & uploads."
+        )
 
 
 async def start_bot_mode(d, b):

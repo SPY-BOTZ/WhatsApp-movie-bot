@@ -80,6 +80,11 @@ Sabhi environment variables ko `.env` file mein ya Koyeb / Heroku / VPS ke Envir
 | `COMMENT_CHANNEL` | Optional | `-1001234567890` | Channel ID / `@username` where member comments from `/comment` are delivered (default: falls back to `POST_CHANNEL`, then `STORAGE_CHANNEL`) |
 | `INDEX_BATCH_SIZE` | Optional | `200` | Messages fetched per batch during `/index` (50–200, default: `200`) |
 | `INDEX_SAVE_INTERVAL` | Optional | `1000` | Atomic `drive.data` save frequency during `/index` (default: every `1000` new files — safe for 100,000+ files) |
+| `INDEX_YEAR_FILTER` | Optional | `` (blank = all years) | Optional year filter for `/index`, Store Channel auto-add, and uploads (e.g. `2026` or `2025,2026`). Live-editable via `/year`! |
+| `AUTO_DELETE_SECONDS` | Optional | `600` | Auto-delete timer in seconds for files sent via Telegram Bot Download (`/start file_<id>`). `600` = 10 min, `0` = off |
+| `STREAM_CONCURRENT_FETCHES` | Optional | `8` | Parallel MTProto chunks fetched per stream/download (2–16) |
+| `STREAM_PREFETCH_QUEUE` | Optional | `16` | Prefetch queue size for smoother seeking & faster downloads (4–32) |
+| `STREAM_MAX_CLIENT_FETCHES` | Optional | `12` | Max concurrent fetches per worker bot client (4–24) |
 | `DATABASE_BACKUP_TIME` | Optional | `60` | Backup interval in seconds (default: `60`) |
 | `SLEEP_THRESHOLD` | Optional | `60` | Delay in seconds before retrying Telegram FloodWait (default: `60`) |
 | `PORT` | Optional | `8000` | Web server port used by `start_main.py` (default: `8000`) |
@@ -110,6 +115,11 @@ POST_CHANNEL=-1001234567890
 COMMENT_CHANNEL=-1001234567890
 INDEX_BATCH_SIZE=200
 INDEX_SAVE_INTERVAL=1000
+INDEX_YEAR_FILTER=
+AUTO_DELETE_SECONDS=600
+STREAM_CONCURRENT_FETCHES=8
+STREAM_PREFETCH_QUEUE=16
+STREAM_MAX_CLIENT_FETCHES=12
 DATABASE_BACKUP_TIME=60
 SLEEP_THRESHOLD=60
 PORT=8000
@@ -117,76 +127,46 @@ PORT=8000
 
 ---
 
-## 🤖 All Bot Commands & Examples / Sabhi Bot Commands
+## 🤖 All Bot Commands A to Z / Sabhi Bot Commands
 
-### 1. Basic & Help
-- `/start` or `/help`
-  - Bot ka welcome message, quick navigation buttons, aur Web Drive ka direct link dikhata hai.
-  - Agar unauthorized user bheje to unka Telegram User ID dikhata hai taaki aap unhe admin bana sakein.
+> **Quick Tip:** Bot par `/start` ya `/help` bhejte hi yeh poori **A to Z** command list turant dikh jati hai!
 
-### 2. Folder Navigation
-- `/set_folder`
-  - Bot aapse poochega ki agle files kis folder mein save karni hain.
-  - Folder ka naam bhejein aur select karein. Sabhi nayi files usi folder mein jaayengi.
-- `/current_folder`
-  - Dikhata hai ki abhi upload folder kaun sa active hai.
+| Command | Alias | Example | Kya Karta Hai |
+|---|---|---|---|
+| `/addadmin <user_id>` | — | `/addadmin 987654321` | Naye user ko bot admin banata hai (ya user ke msg ko reply karein) |
+| `/admins` | — | `/admins` | Sabhi Primary Owners aur dynamic bot admins dikhata hai |
+| `/broadcast <text>` | `/bcast` | `/broadcast New movie added!` | Sabhi bot members ko msg/photo/video broadcast karta hai (reply bhi supported) |
+| `/current_folder` | — | `/current_folder` | Abhi active upload/index folder dikhata hai |
+| `/deladmin <user_id>` | `/removeadmin` | `/deladmin 987654321` | Bot admin ko remove karta hai (ya msg ko reply karein) |
+| `/delete <id/path/name>` | — | `/delete abc123` | Drive se **ek single file** delete karta hai |
+| `/deleteall CONFIRM` | — | `/deleteall CONFIRM` | Drive se **SAARI files** ek sath delete karta hai |
+| `/find <name>` | — | `/find Maatrubhumi` | Files search karke unka naam, size, path aur Delete ID dikhata hai |
+| `/help` | `/start` | `/help` | Full A-to-Z command list aur Web Drive link dikhata hai |
+| `/imdb <movie name>` | — | `/imdb Inception 2010` | Kisi bhi movie ka official poster, rating aur IMDb info search karta hai |
+| `/index <start> <end>` | — | `/index 1 100000` | Primary `STORAGE_CHANNEL` me **zero-copy** bulk indexing (1 lakh+ files safe!) |
+| `/index all <start> <end>` | — | `/index all 1 100000` | Sabhi configured `STORAGE_CHANNEL`s ko ek sath zero-copy index karta hai |
+| `/index <@ch/-100id> <start> <end>` | — | `/index -1001234567890 1 50000` | Doosre channel se files copy + index karta hai (duplicates pehle hi skip!) |
+| `/index_status` | — | `/index_status` | Live bulk index progress, speed, ETA, duplicates & year-filter skips dikhata hai |
+| `/index_stop` | — | `/index_stop` | Chal raha `/index` safely rok kar progress save kar deta hai |
+| `/set <KEY> <VALUE>` | — | `/set POST_CHANNEL -1001234567890` | Koyeb env settings ko **bot se live** update karta hai (permanently saved, no redeploy!) |
+| `/set_folder` | — | `/set_folder` | Nayi uploads/indexing ke liye target folder choose karta hai |
+| `/settings` | `/config` | `/settings` | Sabhi live bot & Koyeb environment settings dikhata hai (secrets hidden) |
+| `/shortener [url]` | — | `/shortener https://example.com` | Shortener/auto-post status dikhata hai ya live URL shorten test karta hai |
+| `/start` | `/help` | `/start` | Welcome message, full A-to-Z command list & Web Drive link (deep-link `/start file_<id>` 10-min auto-delete ke sath file bhejta hai) |
+| `/stats` | `/views` | `/stats` | Total members, files, views, downloads, top files & recent access logs |
+| `/unset <KEY>` | `/reset` | `/unset INDEX_YEAR_FILTER` | Bot override hata kar Koyeb env default value par reset karta hai |
+| `/year [arg]` | — | `/year 2026` / `/year 2025,2026` / `/year off` | Sirf selected sal(on) ki files hi add/index/auto-post hoti hain; baaki sal skip ho jate hain |
 
-### 3. IMDb Movie Information (New!)
-- Automatic on file upload:
-  - Jab bhi aap koi video ya movie file (`.mkv`, `.mp4`, etc.) bhejenge, bot automatically title aur year pehchan kar:
-    - 🖼 **Official Movie Poster Photo**
-    - ⭐ **IMDb Rating** & 🍿 **IMDb Info URL** (caption text ke andar, button nahi!)
-    - 📅 **Release Date, Quality, Audio**
-    - 🔗 **Shortened Direct Download Links + File Size (MB/GB)** (no buttons, clean text post)
-- Manual Command:
-  - `/imdb <Movie or Series Name>`
-  - *Example:* `/imdb Inception 2010`
-  - *Example:* `/imdb Oppenheimer`
-  - *Example:* `/imdb Breaking Bad`
-  - Kisi bhi movie ka poster, cast aur rating turant search karne ke liye.
+### 🎬 Automatic Movie Post, Zero-Duplicate & Year Filter Highlights
+- **Tight Crisp Quality Labels:** Har movie post me tight bold HTML `🍿 480p (491.40 MB) 🎥 👇`, `🍿 720p (1.13 GB) 🎥 👇`, `🍿 1080p (2.40 GB) 🎥 👇` aata hai (koi extra character gap nahi!).
+- **Auto Resolution Detection:** Agar filename me `480p/720p/1080p` nahi likha ho, tab bhi bot video height ya file size se automatically `480p`, `720p` ya `1080p` detect karke `HD #1/#2/#3` ki jagah crisp labels banata hai.
+- **Single Best Link Per Quality:** Har movie post me sirf **1 best `480p`**, **1 best `720p`**, aur **1 best `1080p`** link hi rakha jata hai — koi duplicate `#1/#2` links nahi.
+- **Movie-Level Duplicate Post Block:** Ek hi movie (`imdb_id` ya `title|year`) dubara `POST_CHANNEL` par post nahi hoti (restart ke baad bhi safe!).
+- **Year Filter (`/year`):** Example `/year 2026` set karte hi bulk `/index`, Store Channel auto-add, aur bot uploads me sirf `2026` wali files hi add & post hongi (resolution jaise `1920x1080` ko galat year `1920` nahi mana jata).
+- **10-Min Auto-Delete Delivery:** `✈️ Telegram Bot Download` se file bhejne par notice dikhta hai aur `AUTO_DELETE_SECONDS` (default `600s` = 10 min) baad file automatically delete ho jati hai.
+- **Shortener + Player Page:** `SHORTEN_LINK_TYPE=stream` (default) se shortener verify hone ke baad seedha **SPYBOTZ Media Player page** khulta hai (large `Website Direct Download` + `Telegram Bot Download` buttons aur Privacy Policy / Terms / `Copyright© SPYBOTZ 2026` footer ke sath).
+- **Live Bot Settings (`/set` & `/unset`):** `WEBSITE_URL`, `SHORTENER_URL`, `SHORTENER_API`, `SHORTEN_LINK_TYPE`, `IMDB_API_KEY`, `ENABLE_IMDB`, `HOW_TO_DOWNLOAD_URL`, `MOVIE_BATCH_WAIT`, `POST_CHANNEL`, `COMMENT_CHANNEL`, `EXTRA_STORE_CHANNELS`, `INDEX_YEAR_FILTER`, `AUTO_DELETE_SECONDS`, `INITIAL_FILE_VIEWS`, `INDEX_BATCH_SIZE`, `INDEX_SAVE_INTERVAL`, `ADMIN_PASSWORD`, `STREAM_CONCURRENT_FETCHES`, `STREAM_PREFETCH_QUEUE`, `STREAM_MAX_CLIENT_FETCHES` sabhi bot se bina Koyeb redeploy ke change ho sakte hain (secret keys message send hote hi auto-delete ho jati hain!).
 
-### 4. Admin Management (New!)
-- `/addadmin <Telegram_User_ID>`
-  - Naye user ko bot admin banata hai.
-  - *Example:* `/addadmin 987654321`
-  - *Alternative:* Kisi bhi user ke message ko reply karke `/addadmin` bhejein.
-- `/deladmin <Telegram_User_ID>` (ya `/removeadmin`)
-  - Admin ko remove karta hai.
-  - *Example:* `/deladmin 987654321`
-  - *Alternative:* Admin ke message ko reply karke `/deladmin` bhejein.
-- `/admins`
-  - Sabhi active admins ki list dikhata hai (Primary Owners + dynamically added admins).
-
-### 5. URL Shortener, Auto-Post & Multi-Quality Movie Posts (New!)
-- `/shortener`
-  - Dikhata hai ki `WEBSITE_URL`, `SHORTENER_URL`, `SHORTENER_API`, `SHORTEN_LINK_TYPE`, `HOW_TO_DOWNLOAD_URL`, `MOVIE_BATCH_WAIT`, `POST_CHANNEL`, aur bulk index settings configured hain ya nahi (API key kabhi show nahi hoti).
-- `/shortener <url>`
-  - *Example:* `/shortener https://example.com`
-  - Apne shortener ko Telegram se direct test karne ke liye (exact success/error reason dikhata hai).
-- **Play + Download Page + Quality Size (MB/GB) + Channel Auto-Post:**
-  - Shortener complete hone ke baad link **TG Drive Media Player page** (`/stream?path=...`) kholta hai jahan preview player, **Direct Download** button, aur **Telegram Connect** button milta hai (default `SHORTEN_LINK_TYPE=stream`).
-  - Post clean text + poster format me aati hai (koi `#New_File_Added` ya inline buttons nahi; **IMDb Info** seedha caption text me hota hai).
-  - Har quality ke side me file ka exact size MB/GB me dikhta hai (jaise `480p (450.20 MB) LINK🎥 👇`).
-  - `POST_CHANNEL` set karne par har naya movie/file post automatically Telegram channel par post ho jata hai (bot ko channel me **Admin + Post Messages** permission dein).
-  - **Store Channel Auto-Add + Zero Duplicate Posts:** `STORAGE_CHANNEL` ya `EXTRA_STORE_CHANNELS` me directly koi bhi file add/forward karte hi bot use automatically zero-copy se index aur auto-post kar deta hai (bot ko store channel me Admin rakhein). Duplicate files dubara add ya post nahi hoti (restart ke baad bhi safe!).
-
-### 6. Bulk Indexing — 1 Lakh+ Files • Zero Duplicates (New!)
-- `/index <start_msg_id> <end_msg_id>`
-  - *Example:* `/index 1 100000`
-  - Primary `STORAGE_CHANNEL` me pehle se maujood files ko **zero-copy** se fast index karta hai.
-- `/index all <start_msg_id> <end_msg_id>`
-  - Sabhi configured `STORAGE_CHANNEL` / `EXTRA_STORE_CHANNELS` ko ek sath zero-copy se index karta hai!
-- `/index <@channel ya -100id> <start_msg_id> <end_msg_id>`
-  - *Example:* `/index -1001234567890 1 50000`
-  - Doosre channel se files copy karke `STORAGE_CHANNEL` me index karta hai (duplicate files copy karne se **pehle** hi skip ho jati hain!).
-- `/index_status` — Live progress, speed (msg/s), ETA, duplicates & total files dikhata hai.
-- `/index_stop` — Chal raha index safely rok kar sara progress save kar deta hai.
-
-### 7. Stats & Member Broadcast (New!)
-- `/stats` (ya `/views`)
-  - Total Bot Members, Store Channel(s), Total Files, Total Views/Streams, Total Downloads, Most Viewed Files list, aur Recent Member access logs dikhata hai.
-- `/broadcast <message>` (ya kisi bhi text/photo/video post ko reply karke `/broadcast`)
-  - Sabhi saved bot members ko ek sath message/media broadcast karta hai (FloodWait retry, blocked users auto-cleanup, live progress report).
 
 ---
 
@@ -235,6 +215,11 @@ PORT=8000
      - `POST_CHANNEL` (Auto-post channel ID `-100...` ya `@username`, comma-separated)
      - `INDEX_BATCH_SIZE` (default: `200`)
      - `INDEX_SAVE_INTERVAL` (default: `1000`)
+     - `INDEX_YEAR_FILTER` (optional, e.g. `2026` ya `2025,2026` — ya `/year` se set karein)
+     - `AUTO_DELETE_SECONDS` (default: `600` = 10 min, `0` = off)
+     - `STREAM_CONCURRENT_FETCHES` (default: `8`)
+     - `STREAM_PREFETCH_QUEUE` (default: `16`)
+     - `STREAM_MAX_CLIENT_FETCHES` (default: `12`)
      - `DATABASE_BACKUP_TIME` (default: `60`)
      - `SLEEP_THRESHOLD` (default: `60`)
      - `PORT` (default: `8000`)

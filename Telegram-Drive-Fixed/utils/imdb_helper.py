@@ -391,36 +391,79 @@ def extract_media_details(file_name: str, imdb_info: Optional[Dict[str, Any]] = 
     }
 
 
+_YEAR_TOKEN_RE = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d|x|X)")
+
+
+def extract_years_from_text(text: str) -> set:
+    if not text:
+        return set()
+    return set(_YEAR_TOKEN_RE.findall(str(text)))
+
+
+def matches_year_filter(file_name: str, caption: str = "", allowed_years=None) -> bool:
+    """Returns True if allowed_years is empty OR filename/caption contains at least one allowed 4-digit year."""
+    if not allowed_years:
+        return True
+    allowed = {str(y).strip() for y in allowed_years if str(y).strip()}
+    if not allowed:
+        return True
+    found = extract_years_from_text(file_name)
+    if found & allowed:
+        return True
+    if caption:
+        found_cap = extract_years_from_text(caption)
+        if found_cap & allowed:
+            return True
+    return False
+
+
+def infer_movie_resolution(current_res: str, file_size: int = 0, video_height: int = 0) -> tuple[str, int]:
+    """Infers crisp 480p/720p/1080p label from video height or file size when filename omits resolution."""
+    res = str(current_res or "").strip()
+    if res and res.upper() != "HD":
+        order_map = {"360p": 360, "480p": 480, "720p": 720, "1080p": 1080, "2160p": 2160, "4K": 2160}
+        return res, order_map.get(res, 999)
+    try:
+        h = int(video_height or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if h >= 900:
+        return "1080p", 1080
+    if h >= 600:
+        return "720p", 720
+    if h >= 360:
+        return "480p", 480
+    try:
+        sz = int(file_size or 0)
+    except (TypeError, ValueError):
+        sz = 0
+    if sz > 0:
+        mb = sz / (1024 * 1024)
+        if mb >= 1800:
+            return "1080p", 1080
+        if mb >= 750:
+            return "720p", 720
+        return "480p", 480
+    return "HD", 999
+
+
 def _to_bold_display(text: str) -> str:
-    """Converts ASCII letters/digits to double-width full-width uppercase glyphs so quality & size look much larger."""
-    out = []
-    for ch in str(text or ""):
-        code = ord(ch)
-        if 48 <= code <= 57:  # 0-9 -> ０-９
-            out.append(chr(0xFF10 + (code - 48)))
-        elif 65 <= code <= 90:  # A-Z -> Ａ-Ｚ
-            out.append(chr(0xFF21 + (code - 65)))
-        elif 97 <= code <= 122:  # a-z -> Ａ-Ｚ (uppercase full-width looks largest)
-            out.append(chr(0xFF21 + (code - 97)))
-        else:
-            out.append(ch)
-    return "".join(out)
+    """Keeps tight natural character spacing (no ugly full-width gaps) while preserving clean uppercase labels."""
+    return str(text or "").strip()
 
 
 def _format_quality_size_display(label: str, size_str: str) -> str:
-    big_label = _to_bold_display(label)
+    clean_label = _to_bold_display(label)
     if size_str:
-        big_size = _to_bold_display(size_str)
-        return f"🍿 **{big_label} ({big_size})** 🎥 👇"
-    return f"🍿 **{big_label}** 🎥 👇"
+        return f"🍿 **{clean_label} ({size_str})** 🎥 👇"
+    return f"🍿 **{clean_label}** 🎥 👇"
 
 
 def _format_quality_size_display_html(escaped_label: str, escaped_size: str) -> str:
-    big_label = _to_bold_display(escaped_label)
+    clean_label = _to_bold_display(escaped_label)
     if escaped_size:
-        big_size = _to_bold_display(escaped_size)
-        return f"🍿 <b>{big_label} ({big_size})</b> 🎥 👇"
-    return f"🍿 <b>{big_label}</b> 🎥 👇"
+        return f"🍿 <b>{clean_label} ({escaped_size})</b> 🎥 👇"
+    return f"🍿 <b>{clean_label}</b> 🎥 👇"
 
 
 def format_movie_batch_caption(
