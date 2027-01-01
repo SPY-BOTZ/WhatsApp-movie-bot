@@ -148,6 +148,9 @@ PORT=8000
 | `/index <@ch/-100id> <start> <end>` | — | `/index -1001234567890 1 50000` | Doosre channel se files copy + index karta hai (duplicates pehle hi skip!) |
 | `/index_status` | — | `/index_status` | Live bulk index progress, speed, ETA, duplicates & year-filter skips dikhata hai |
 | `/index_stop` | — | `/index_stop` | Chal raha `/index` safely rok kar progress save kar deta hai |
+| `/postall [year] [count\|all]` | — | `/postall 20` / `/postall 2026 50` | Already-indexed Drive movies ko safely (6s delay, grouped single poster, zero duplicates) `POST_CHANNEL` par post karta hai |
+| `/post_status` | — | `/post_status` | Live `/postall` channel posting progress, duplicates & ETA dikhata hai |
+| `/post_stop` | — | `/post_stop` | Chal raha `/postall` queue safely rok kar progress save kar deta hai |
 | `/set <KEY> <VALUE>` | — | `/set POST_CHANNEL -1001234567890` | Koyeb env settings ko **bot se live** update karta hai (permanently saved, no redeploy!) |
 | `/set_folder` | — | `/set_folder` | Nayi uploads/indexing ke liye target folder choose karta hai |
 | `/settings` | `/config` | `/settings` | Sabhi live bot & Koyeb environment settings dikhata hai (secrets hidden) |

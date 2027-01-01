@@ -171,6 +171,9 @@ All commands (A to Z) are listed below:
 • /index `<@ch or -100id> <start> <end>` — Copy & index another channel
 • /index_status — Check live bulk index progress, duplicates & year skips
 • /index_stop — Safely stop & save running bulk index
+• /postall `[year] [count|all]` — Post indexed Drive movies to `POST_CHANNEL`
+• /post_status — Check live channel auto-post progress
+• /post_stop — Safely stop running `/postall` queue
 • /set `<KEY> <VALUE>` — Change any Koyeb env setting live (saved permanently)
 • /set_folder — Choose target folder for new uploads/indexing
 • /settings (alias: /config) — View all live bot & Koyeb settings
@@ -213,6 +216,19 @@ _INDEX_STATE = {
     "started_at": 0.0,
     "finished_at": 0.0,
     "same_channel": True,
+    "status": "idle",
+}
+_POSTALL_STATE = {
+    "running": False,
+    "stop_requested": False,
+    "year_filter": "",
+    "total": 0,
+    "processed": 0,
+    "posted": 0,
+    "skipped_dup": 0,
+    "failed": 0,
+    "started_at": 0.0,
+    "finished_at": 0.0,
     "status": "idle",
 }
 DRIVE_DATA = None
@@ -1906,6 +1922,29 @@ async def _run_bulk_index(
         _INDEX_STATE["status"] = "stopped" if stopped else "completed"
         label = "🛑 **Bulk Indexing Stopped (Progress Saved)**" if stopped else "✅ **Bulk Indexing Completed!**"
         await _update_progress(force=True, final_label=label)
+        # Send a fresh notification message (editing the old message won't notify on Telegram)
+        try:
+            year_lbl = getattr(config, "INDEX_YEAR_FILTER", "") or "All years"
+            post_hint = (
+                "\n\n📢 **Next step:** Bulk `/index` only adds files to Drive (it does not auto-post to avoid FloodWait).\n"
+                "To publish these indexed movies to your `POST_CHANNEL`, run:\n"
+                "• `/postall 20` (posts 20 movies safely)\n"
+                "• `/postall 100` or `/postall all`"
+                if getattr(config, "POST_CHANNELS", None)
+                else "\n\nℹ️ Set `POST_CHANNEL` first (`/set POST_CHANNEL -100...`), then run `/postall 20` to post them."
+            )
+            await safe_reply_text(
+                status_msg,
+                f"{label}\n"
+                f"• **Newly Indexed:** `{_INDEX_STATE['indexed']:,}`\n"
+                f"• **Duplicates Skipped:** `{_INDEX_STATE['skipped_dup']:,}`\n"
+                f"• **Year Filter (`{year_lbl}`) Skipped:** `{_INDEX_STATE['skipped_year']:,}`\n"
+                f"• **Failed:** `{_INDEX_STATE['failed']:,}`\n"
+                f"• **Total Files in Drive:** `{drive.get_file_count():,}`"
+                f"{post_hint}"
+            )
+        except Exception:
+            pass
         logger.info(
             f"Bulk index {_INDEX_STATE['status']}: indexed={_INDEX_STATE['indexed']}, "
             f"dup={_INDEX_STATE['skipped_dup']}, year_skip={_INDEX_STATE['skipped_year']}, "
@@ -2778,6 +2817,431 @@ async def year_filter_handler(client: Client, message: Message):
             message,
             "✅ **Year Filter Turned OFF:** All years are now allowed for indexing, store auto-add & uploads."
         )
+
+
+@main_bot.on_message(filters.command("post_status") & filters.private)
+async def post_status_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    st = _POSTALL_STATE
+    elapsed = (time.time() - st["started_at"]) if st["running"] and st["started_at"] else (
+        st["finished_at"] - st["started_at"] if st["finished_at"] and st["started_at"] else 0
+    )
+    speed = (st["processed"] / elapsed) if elapsed > 0 else 0.0
+    eta = _format_eta(max(0, st["total"] - st["processed"]) / speed) if st["running"] and speed > 0 else "N/A"
+    await safe_reply_text(
+        message,
+        "📢 **Channel Auto-Post Status (`/postall`)**\n"
+        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"• **State:** `{st['status']}`\n"
+        f"• **Year Filter:** `{st['year_filter'] or 'All years'}`\n"
+        f"• **Progress:** `{st['processed']:,} / {st['total']:,}` movie(s)\n"
+        f"• **Posted:** `{st['posted']:,}`\n"
+        f"• **Skipped (Already Posted):** `{st['skipped_dup']:,}`\n"
+        f"• **Failed:** `{st['failed']:,}`\n"
+        f"• **ETA:** `{eta}`"
+    )
+
+
+@main_bot.on_message(filters.command("post_stop") & filters.private)
+async def post_stop_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+    if not _POSTALL_STATE["running"]:
+        await safe_reply_text(message, "ℹ️ No `/postall` job is currently running.")
+        return
+    _POSTALL_STATE["stop_requested"] = True
+    await safe_reply_text(message, "🛑 Stop requested! Current post will finish and progress will be saved safely.")
+
+
+async def _run_postall_job(status_msg: Message, groups: list, allowed_year_label: str):
+    drive = ensure_drive_data()
+    base_url = get_base_url()
+    how_to_url = getattr(config, "HOW_TO_DOWNLOAD_URL", "").strip()
+    shorten_type = getattr(config, "SHORTEN_LINK_TYPE", "stream")
+    comment_url = f"{base_url}/comment" if base_url else ""
+
+    _POSTALL_STATE.update({
+        "running": True,
+        "stop_requested": False,
+        "year_filter": allowed_year_label,
+        "total": len(groups),
+        "processed": 0,
+        "posted": 0,
+        "skipped_dup": 0,
+        "failed": 0,
+        "started_at": time.time(),
+        "finished_at": 0.0,
+        "status": "running",
+    })
+
+    last_ui = 0.0
+
+    async def _refresh_ui(force: bool = False, header: str = ""):
+        nonlocal last_ui
+        now = time.time()
+        if not force and (now - last_ui) < 10.0:
+            return
+        last_ui = now
+        st = _POSTALL_STATE
+        elapsed = max(0.1, now - st["started_at"])
+        speed = st["processed"] / elapsed
+        eta = _format_eta(max(0, st["total"] - st["processed"]) / speed) if speed > 0 and not header else "Done"
+        title = header or "⏳ **Posting Indexed Movies to Channel...**"
+        try:
+            await safe_edit_text(
+                status_msg,
+                f"{title}\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• **Year Filter:** `{allowed_year_label or 'All years'}`\n"
+                f"• **Progress:** `{st['processed']:,} / {st['total']:,}` movie(s)\n"
+                f"• **Posted:** `{st['posted']:,}`\n"
+                f"• **Skipped (Duplicate):** `{st['skipped_dup']:,}`\n"
+                f"• **Failed:** `{st['failed']:,}`\n"
+                f"• **ETA:** `{eta}`\n\n"
+                "💡 Use `/post_stop` anytime to stop safely."
+            )
+        except Exception:
+            pass
+
+    try:
+        for grp in groups:
+            if _POSTALL_STATE["stop_requested"]:
+                break
+            _POSTALL_STATE["processed"] += 1
+            temp_poster_path = ""
+            try:
+                raw_items = grp["items"]
+                items = [
+                    it for it in raw_items
+                    if not drive.is_file_posted(
+                        msg_id=it.get("msg_id"),
+                        chat_id=it.get("chat_id"),
+                        unique_id=it.get("unique_id"),
+                        name=it.get("file_name"),
+                        size=it.get("file_size"),
+                    )
+                ]
+                if not items:
+                    _POSTALL_STATE["skipped_dup"] += 1
+                    await _refresh_ui()
+                    continue
+
+                imdb_info = None
+                if getattr(config, "ENABLE_IMDB", True):
+                    try:
+                        imdb_info = await get_imdb_info(items[0]["file_name"])
+                    except Exception as imdb_err:
+                        logger.debug(f"/postall IMDb fetch skipped: {imdb_err}")
+
+                for item in items:
+                    details = extract_media_details(item["file_name"], imdb_info)
+                    res_label, res_order = infer_movie_resolution(details["resolution"], item.get("file_size", 0), 0)
+                    item["resolution"] = res_label
+                    item["resolution_order"] = res_order
+                    item["source_quality"] = details["source_quality"]
+                    item["audio"] = details["audio"]
+                    item["episode"] = details.get("episode", "")
+                    item["episode_order"] = details.get("episode_order", 0)
+
+                is_episode_batch = any(it.get("episode") for it in items)
+                if not is_episode_batch:
+                    allowed_order = ("480p", "720p", "1080p")
+                    best_by_res = {}
+                    for it in items:
+                        res = str(it.get("resolution") or "").lower().strip()
+                        if res in allowed_order:
+                            prev = best_by_res.get(res)
+                            if prev is None or (it.get("file_size") or 0) > (prev.get("file_size") or 0):
+                                best_by_res[res] = it
+                    items = (
+                        [best_by_res[r] for r in allowed_order if r in best_by_res]
+                        if best_by_res
+                        else [max(items, key=lambda x: x.get("file_size", 0))]
+                    )
+
+                items.sort(key=lambda x: (x.get("episode_order", 0), x.get("resolution_order", 9999), x.get("file_size", 0)))
+                for item in items:
+                    if not is_episode_batch:
+                        item["quality_label"] = item["resolution"] or "HD"
+                    else:
+                        ep = item.get("episode") or ""
+                        res = item["resolution"]
+                        item["quality_label"] = f"{ep} • {res}" if (ep and res != "HD") else (ep or res)
+
+                clean_title, parsed_year = clean_movie_title(items[0]["file_name"])
+                movie_key = ""
+                if not is_episode_batch:
+                    raw_imdb_id = (imdb_info.get("imdb_id") or "").strip().lower() if imdb_info else ""
+                    if raw_imdb_id:
+                        movie_key = f"imdb:{raw_imdb_id}"
+                    elif clean_title:
+                        yk = (imdb_info.get("year") if imdb_info else "") or parsed_year or ""
+                        if str(yk).upper() == "N/A":
+                            yk = ""
+                        movie_key = f"title:{clean_title.lower().strip()}|{str(yk).strip()}"
+
+                async with _MOVIE_POST_LOCK:
+                    if not is_episode_batch and movie_key and drive.is_movie_key_posted(movie_key):
+                        _POSTALL_STATE["skipped_dup"] += 1
+                        await _refresh_ui()
+                        continue
+
+                    for it in items:
+                        if shorten_type == "both":
+                            s_url, _, _ = await shorten_url_with_status(it["stream_url"])
+                            d_url, _, _ = await shorten_url_with_status(it["download_url"])
+                            it["short_stream_url"] = s_url
+                            it["short_download_url"] = d_url
+                        elif shorten_type == "download":
+                            d_url, _, _ = await shorten_url_with_status(it["download_url"])
+                            it["short_download_url"] = d_url
+                            it["short_stream_url"] = it["stream_url"]
+                        else:
+                            s_url, _, _ = await shorten_url_with_status(it["stream_url"])
+                            it["short_stream_url"] = s_url
+                            it["short_download_url"] = it["download_url"]
+
+                    imdb_url = ""
+                    if imdb_info:
+                        display_title = imdb_info.get("title") or clean_title
+                        year_val = imdb_info.get("year") or parsed_year or ""
+                        if year_val and year_val != "N/A" and str(year_val) not in display_title:
+                            display_title = f"{display_title} ({year_val})"
+                        released = imdb_info.get("released")
+                        release_date = released if released and released != "N/A" else (year_val if year_val and year_val != "N/A" else "")
+                        rating = imdb_info.get("rating", "")
+                        imdb_url = imdb_info.get("imdb_url") or ""
+                    else:
+                        display_title = f"{clean_title} ({parsed_year})" if parsed_year else (clean_title or items[0]["file_name"])
+                        release_date = parsed_year or ""
+                        rating = ""
+
+                    qualities, audios = [], []
+                    for it in items:
+                        if it["source_quality"] and it["source_quality"] not in qualities:
+                            qualities.append(it["source_quality"])
+                        if it["audio"] and it["audio"] not in audios:
+                            audios.append(it["audio"])
+
+                    quality_text = " / ".join(qualities) if qualities else "HDRip"
+                    audio_text = " / ".join(audios) if audios else "Original"
+
+                    full_caption = format_movie_batch_caption_html(
+                        title=display_title,
+                        release_date=release_date,
+                        quality=quality_text,
+                        audio=audio_text,
+                        entries=items,
+                        how_to_download_url=how_to_url,
+                        rating=rating,
+                        imdb_url=imdb_url,
+                        comment_url=comment_url,
+                        shorten_link_type=shorten_type,
+                        include_header=True,
+                        include_links=True,
+                    )
+                    header_caption = format_movie_batch_caption_html(
+                        title=display_title,
+                        release_date=release_date,
+                        quality=quality_text,
+                        audio=audio_text,
+                        entries=items,
+                        how_to_download_url=how_to_url,
+                        rating=rating,
+                        imdb_url=imdb_url,
+                        comment_url=comment_url,
+                        shorten_link_type=shorten_type,
+                        include_header=True,
+                        include_links=False,
+                    )
+                    links_text = format_movie_batch_caption_html(
+                        title=display_title,
+                        release_date=release_date,
+                        quality=quality_text,
+                        audio=audio_text,
+                        entries=items,
+                        how_to_download_url=how_to_url,
+                        rating=rating,
+                        imdb_url=imdb_url,
+                        comment_url=comment_url,
+                        shorten_link_type=shorten_type,
+                        include_header=False,
+                        include_links=True,
+                    )
+
+                    imdb_poster_url = imdb_info.get("poster") if imdb_info else ""
+                    src_msgs = []
+                    if not imdb_poster_url:
+                        try:
+                            first_cid = items[0].get("chat_id") or config.STORAGE_CHANNEL
+                            first_mid = items[0].get("msg_id")
+                            if first_mid:
+                                fetched_msg = await _run_with_floodwait(
+                                    lambda c=first_cid, m=first_mid: main_bot.get_messages(c, m),
+                                    max_retries=2,
+                                )
+                                if fetched_msg:
+                                    src_msgs.append(fetched_msg)
+                        except Exception:
+                            pass
+                    poster, temp_poster_path = await _resolve_batch_poster(imdb_poster_url, src_msgs)
+
+                    posted_count, _ = await _post_to_channels(
+                        poster=poster or None,
+                        full_caption=full_caption,
+                        header_caption=header_caption,
+                        links_text=links_text,
+                        reply_markup=None,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    if posted_count > 0:
+                        if not is_episode_batch and movie_key:
+                            drive.mark_movie_key_posted(movie_key)
+                        for it in raw_items:
+                            drive.mark_file_posted(
+                                msg_id=it.get("msg_id"),
+                                chat_id=it.get("chat_id"),
+                                unique_id=it.get("unique_id"),
+                                name=it.get("file_name"),
+                                size=it.get("file_size"),
+                            )
+                        _POSTALL_STATE["posted"] += 1
+                        if _POSTALL_STATE["posted"] % 10 == 0:
+                            await drive.save_async(quiet=True)
+                    else:
+                        _POSTALL_STATE["failed"] += 1
+            except Exception as post_err:
+                logger.warning(f"/postall error on group: {post_err}")
+                _POSTALL_STATE["failed"] += 1
+            finally:
+                if temp_poster_path and os.path.exists(temp_poster_path):
+                    try:
+                        os.unlink(temp_poster_path)
+                    except OSError:
+                        pass
+
+            await _refresh_ui()
+            await asyncio.sleep(6.0)
+
+        await drive.save_async(quiet=True)
+        _POSTALL_STATE["finished_at"] = time.time()
+        stopped = _POSTALL_STATE["stop_requested"]
+        _POSTALL_STATE["status"] = "stopped" if stopped else "completed"
+        hdr = "🛑 **Channel Auto-Post Stopped**" if stopped else "✅ **Channel Auto-Post Completed!**"
+        await _refresh_ui(force=True, header=hdr)
+        try:
+            await safe_reply_text(
+                status_msg,
+                f"{hdr}\n• **Posted:** `{_POSTALL_STATE['posted']:,}`\n"
+                f"• **Skipped (Duplicate):** `{_POSTALL_STATE['skipped_dup']:,}`\n"
+                f"• **Failed:** `{_POSTALL_STATE['failed']:,}`"
+            )
+        except Exception:
+            pass
+    except Exception as fatal_err:
+        logger.error(f"/postall fatal error: {fatal_err}")
+        _POSTALL_STATE["status"] = f"error: {fatal_err}"
+        _POSTALL_STATE["finished_at"] = time.time()
+        try:
+            await drive.save_async(quiet=True)
+        except Exception:
+            pass
+        await _refresh_ui(force=True, header=f"❌ **Channel Auto-Post Error:** `{fatal_err}`")
+    finally:
+        _POSTALL_STATE["running"] = False
+
+
+@main_bot.on_message(filters.command("postall") & filters.private)
+async def postall_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else 0
+    if not is_admin(user_id):
+        await safe_reply_text(message, f"❌ Access denied. Your User ID is `{user_id}`.")
+        return
+
+    if _POSTALL_STATE["running"]:
+        await safe_reply_text(message, "⏳ A `/postall` job is already running! Check `/post_status` or stop with `/post_stop`.")
+        return
+
+    if not getattr(config, "POST_CHANNELS", None):
+        await safe_reply_text(message, "❌ `POST_CHANNEL` is not configured! Set it first:\n`/set POST_CHANNEL -1001234567890`")
+        return
+
+    base_url = get_base_url()
+    if not base_url:
+        await safe_reply_text(message, "❌ `WEBSITE_URL` is not configured! Set your real Koyeb URL first with `/set WEBSITE_URL https://...`.")
+        return
+
+    parts = (message.text or "").split()[1:]
+    year_arg = None
+    limit = 50
+    for tok in parts:
+        tl = tok.lower().strip()
+        if tl == "all":
+            limit = 0
+        elif len(tl) == 4 and tl.isdigit() and tl.startswith(("19", "20")) and year_arg is None:
+            year_arg = {tl}
+        elif tl.isdigit():
+            limit = max(1, min(5000, int(tl)))
+
+    allowed_years = year_arg if year_arg is not None else getattr(config, "ALLOWED_INDEX_YEARS", None)
+    year_label = ",".join(sorted(allowed_years)) if allowed_years else ""
+
+    drive = ensure_drive_data()
+    video_exts = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".ogv", ".m4v", ".flv", ".wmv")
+    grouped = {}
+    for file_path, fobj in drive.iter_all_files():
+        fname = getattr(fobj, "name", "") or ""
+        if not fname.lower().endswith(video_exts):
+            continue
+        fsize = getattr(fobj, "size", 0) or 0
+        fchat = getattr(fobj, "chat_id", None) or config.STORAGE_CHANNEL
+        fmid = getattr(fobj, "file_id", 0)
+        fuid = getattr(fobj, "unique_id", None)
+        if allowed_years and not matches_year_filter(fname, "", allowed_years):
+            continue
+        if drive.is_file_posted(msg_id=fmid, chat_id=fchat, unique_id=fuid, name=fname, size=fsize):
+            continue
+        mkey = get_batch_match_key(fname)
+        entry = {
+            "file_name": fname,
+            "file_size": fsize,
+            "size_str": format_bytes(fsize),
+            "file_path": file_path,
+            "download_url": f"{base_url}/file?path={file_path}&download=1",
+            "stream_url": f"{base_url}/stream?path={file_path}",
+            "chat_id": fchat,
+            "msg_id": fmid,
+            "unique_id": fuid,
+        }
+        grouped.setdefault(mkey, {"items": []})["items"].append(entry)
+
+    groups = list(grouped.values())
+    if not groups:
+        await safe_reply_text(
+            message,
+            f"ℹ️ No unposted indexed video movies found for year filter `{year_label or 'All years'}`."
+        )
+        return
+
+    total_available = len(groups)
+    if limit > 0:
+        groups = groups[:limit]
+
+    status_msg = await safe_reply_text(
+        message,
+        f"⏳ **Starting Channel Auto-Post...**\n"
+        f"• **Matching Unposted Movies:** `{total_available:,}`\n"
+        f"• **Queued This Run:** `{len(groups):,}`\n"
+        f"• **Year Filter:** `{year_label or 'All years'}`\n"
+        f"• **Delay:** `6s / post` (safe against FloodWait)\n\n"
+        "Use `/post_status` to check progress or `/post_stop` to stop anytime."
+    )
+    asyncio.create_task(_run_postall_job(status_msg, groups, year_label))
 
 
 async def start_bot_mode(d, b):

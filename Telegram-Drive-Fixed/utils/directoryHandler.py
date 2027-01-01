@@ -737,6 +737,24 @@ class NewDriveData:
         logger.info(f"Search completed. Found {len(search_results)} matching items.")
         return search_results
 
+    def iter_all_files(self, include_trashed: bool = False):
+        """Returns list of (full_drive_path, File) tuples across all folders."""
+        root_dir = self.get_directory("/")
+        collected = []
+
+        def _walk(folder, prefix: str):
+            for item in list(folder.contents.values()):
+                if not include_trashed and getattr(item, "trash", False):
+                    continue
+                item_path = f"{prefix}/{item.id}" if prefix else f"/{item.id}"
+                if getattr(item, "type", "") == "file":
+                    collected.append((item_path, item))
+                elif getattr(item, "type", "") == "folder":
+                    _walk(item, item_path)
+
+        _walk(root_dir, "")
+        return collected
+
     def get_analytics_summary(self):
         root_dir = self.get_directory("/")
         all_files = []
