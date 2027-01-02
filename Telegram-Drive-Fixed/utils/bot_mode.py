@@ -168,7 +168,7 @@ All commands (A to Z) are listed below:
 • /imdb `<movie name>` — Search IMDb poster, rating & info
 • /index `<start_id> <end_id>` — Zero-copy bulk index primary Storage Channel
 • /index `all <start_id> <end_id>` — Bulk index ALL Storage Channels
-• /index `<@ch or -100id> <start> <end>` — Copy & index another channel
+• /index `<@ch or -100id> <start> <end>` — Zero-copy index any channel (no copy to store)
 • /index_status — Check live bulk index progress, duplicates & year skips
 • /index_stop — Safely stop & save running bulk index
 • /postall `[year] [count|all]` — Post indexed Drive movies to `POST_CHANNEL`
@@ -1691,7 +1691,7 @@ async def index_status_handler(client: Client, message: Message):
         "📦 **Bulk Index Status**\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"• **State:** `{st['status']}`\n"
-        f"• **Source Chat:** `{st['source_chat'] or 'None'}` ({'Direct Zero-Copy' if st['same_channel'] else 'Copy + Index'})\n"
+        f"• **Source Chat:** `{st['source_chat'] or 'None'}` (Direct Zero-Copy)\n"
         f"• **Year Filter:** `{year_lbl}`\n"
         f"• **Range:** `{st['start_id']} → {st['end_id']}`\n"
         f"• **Progress:** `{st['processed']:,} / {st['total']:,}` (`{pct:.1f}%`)\n"
@@ -1772,7 +1772,7 @@ async def _run_bulk_index(
         eta = _format_eta(max(0, total - proc) / speed) if speed > 0 and not final_label else "Done"
         pct = (proc / total * 100) if total > 0 else 100.0
         header = final_label or "⏳ **Bulk Indexing Running...**"
-        mode_lbl = "Zero-Copy" if _INDEX_STATE["same_channel"] else "Copy + Index"
+        mode_lbl = "Zero-Copy"
         year_lbl = getattr(config, "INDEX_YEAR_FILTER", "") or "All years"
         text = (
             f"{header}\n"
@@ -1799,9 +1799,9 @@ async def _run_bulk_index(
         for source_chat in source_chats:
             if _INDEX_STATE["stop_requested"]:
                 break
-            same_channel = _is_configured_store_channel(source_chat)
+            same_channel = True
             _INDEX_STATE["source_chat"] = source_chat
-            _INDEX_STATE["same_channel"] = same_channel
+            _INDEX_STATE["same_channel"] = True
 
             for chunk_start in range(start_id, end_id + 1, batch_size):
                 if _INDEX_STATE["stop_requested"]:
@@ -1844,6 +1844,11 @@ async def _run_bulk_index(
                         src_name = get_name(msg)
                         src_size = getattr(media, "file_size", 0) or 0
                         src_uid = getattr(media, "file_unique_id", None)
+                        resolved_chat_id = (
+                            msg.chat.id
+                            if getattr(msg, "chat", None) and getattr(msg.chat, "id", None) is not None
+                            else source_chat
+                        )
 
                         # Year filter check (configured via /year or INDEX_YEAR_FILTER env)
                         allowed_years = getattr(config, "ALLOWED_INDEX_YEARS", None)
@@ -1851,10 +1856,10 @@ async def _run_bulk_index(
                             _INDEX_STATE["skipped_year"] += 1
                             continue
 
-                        # Strict duplicate check BEFORE copying or adding (catches msg_id, file_unique_id, and name+size!)
+                        # Strict duplicate check BEFORE adding (catches msg_id, file_unique_id, and name+size!)
                         if drive.has_duplicate_file(
-                            msg_id=msg.id if same_channel else None,
-                            chat_id=source_chat if same_channel else None,
+                            msg_id=msg.id,
+                            chat_id=resolved_chat_id,
                             unique_id=src_uid,
                             name=src_name,
                             size=src_size,
@@ -1862,44 +1867,16 @@ async def _run_bulk_index(
                             _INDEX_STATE["skipped_dup"] += 1
                             continue
 
-                        if same_channel:
-                            drive.new_file(
-                                target_folder,
-                                src_name,
-                                msg.id,
-                                src_size,
-                                save_now=False,
-                                chat_id=source_chat,
-                                unique_id=src_uid,
-                            )
-                        else:
-                            copied = await _copy_with_retry(msg, config.STORAGE_CHANNEL, max_retries=5)
-                            copied_media = get_media_from_message(copied)
-                            if not copied_media:
-                                _INDEX_STATE["skipped_empty"] += 1
-                                continue
-                            copied_name = get_name(copied)
-                            copied_size = getattr(copied_media, "file_size", 0) or 0
-                            copied_uid = getattr(copied_media, "file_unique_id", None) or src_uid
-                            if drive.has_duplicate_file(
-                                msg_id=copied.id,
-                                chat_id=config.STORAGE_CHANNEL,
-                                unique_id=copied_uid,
-                                name=copied_name,
-                                size=copied_size,
-                            ):
-                                _INDEX_STATE["skipped_dup"] += 1
-                                continue
-                            drive.new_file(
-                                target_folder,
-                                copied_name,
-                                copied.id,
-                                copied_size,
-                                save_now=False,
-                                chat_id=config.STORAGE_CHANNEL,
-                                unique_id=copied_uid,
-                            )
-                            await asyncio.sleep(0.25)
+                        # Always Zero-Copy: never send or copy files into STORAGE_CHANNEL during /index
+                        drive.new_file(
+                            target_folder,
+                            src_name,
+                            msg.id,
+                            src_size,
+                            save_now=False,
+                            chat_id=resolved_chat_id,
+                            unique_id=src_uid,
+                        )
 
                         _INDEX_STATE["indexed"] += 1
                         unsaved_new += 1
@@ -1912,7 +1889,7 @@ async def _run_bulk_index(
                         _INDEX_STATE["failed"] += 1
 
                 await _update_progress()
-                await asyncio.sleep(0.2 if same_channel else 0.5)
+                await asyncio.sleep(0.2)
 
         if unsaved_new > 0 or getattr(drive, "_dirty_on_disk", False):
             await drive.save_async(quiet=True)
@@ -1994,9 +1971,10 @@ async def index_handler(client: Client, message: Message):
             "  *Example:* `/index 1 100000`\n\n"
             f"• **All Configured Store Channels ({store_count} configured):**\n"
             "  `/index all <start_msg_id> <end_msg_id>`\n\n"
-            "• **Specific Channel (Zero-Copy if in STORAGE_CHANNEL, else Copy + Index):**\n"
+            "• **Specific Channel (Direct Zero-Copy — NEVER copies/sends to STORAGE_CHANNEL):**\n"
             "  `/index <@channel or -100id> <start_msg_id> <end_msg_id>`\n"
             "  *Example:* `/index -1001234567890 1 50000`\n\n"
+            "💡 Make sure your bot(s) have access to the source channel so streaming/download works without copying.\n"
             "💡 Duplicate files are automatically skipped by message ID, Telegram unique ID, and filename+size.\n"
             "• Check progress: `/index_status`\n"
             "• Stop safely anytime: `/index_stop`"

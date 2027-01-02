@@ -145,7 +145,7 @@ PORT=8000
 | `/imdb <movie name>` | — | `/imdb Inception 2010` | Kisi bhi movie ka official poster, rating aur IMDb info search karta hai |
 | `/index <start> <end>` | — | `/index 1 100000` | Primary `STORAGE_CHANNEL` me **zero-copy** bulk indexing (1 lakh+ files safe!) |
 | `/index all <start> <end>` | — | `/index all 1 100000` | Sabhi configured `STORAGE_CHANNEL`s ko ek sath zero-copy index karta hai |
-| `/index <@ch/-100id> <start> <end>` | — | `/index -1001234567890 1 50000` | Doosre channel se files copy + index karta hai (duplicates pehle hi skip!) |
+| `/index <@ch/-100id> <start> <end>` | — | `/index -1001234567890 1 50000` | Kisi bhi channel se **zero-copy** index karta hai (store channel me copy/send OFF, duplicates auto-skip!) |
 | `/index_status` | — | `/index_status` | Live bulk index progress, speed, ETA, duplicates & year-filter skips dikhata hai |
 | `/index_stop` | — | `/index_stop` | Chal raha `/index` safely rok kar progress save kar deta hai |
 | `/postall [year] [count\|all]` | — | `/postall 20` / `/postall 2026 50` | Already-indexed Drive movies ko safely (6s delay, grouped single poster, zero duplicates) `POST_CHANNEL` par post karta hai |
